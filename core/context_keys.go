@@ -20,12 +20,15 @@ const (
 	AWSSecretAccessKeyKey ctxKey = "JANITOR_AWS_SECRET_ACCESS_KEY"
 	VultrPatKey           ctxKey = "JANITOR_VULTR_PAT"
 	HetznerPatKey         ctxKey = "JANITOR_HETZNER_PAT"
+	GCPProjectKey         ctxKey = "JANITOR_GCP_PROJECT"
+	GCPCredentialsKey     ctxKey = "JANITOR_GCP_CREDENTIALS"
 
 	// test-only: optional base-URL overrides per provider. when set, the
 	// executor's client() method points the SDK at the given URL.
 	DOBaseURLKey      ctxKey = "JANITOR_DO_BASE_URL"
 	VultrBaseURLKey   ctxKey = "JANITOR_VULTR_BASE_URL"
 	HetznerBaseURLKey ctxKey = "JANITOR_HETZNER_BASE_URL"
+	GCPBaseURLKey     ctxKey = "JANITOR_GCP_BASE_URL"
 
 	// ExecutorKey is where main stashes the resolved ExecutorInterface for the
 	// current cloud so helper funcs in main.go can pull it back out.

@@ -1,0 +1,275 @@
+package executors
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/cloud66/janitor/core"
+	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/option"
+)
+
+// GoogleCloud encapsulates all Google Compute Engine calls. Implements
+// core.ExecutorInterface directly (no embedded base) for compile-time coverage.
+type GoogleCloud struct{}
+
+// compile-time interface assertion
+var _ core.ExecutorInterface = GoogleCloud{}
+
+// resource kinds, spelled as they appear in Google resource paths
+const (
+	gcpKindInstance = "instances"
+	gcpKindDisk     = "disks"
+)
+
+// ServersGet returns all VMs in the project, across every zone.
+func (g GoogleCloud) ServersGet(ctx context.Context, vendorIDs []string, regions []string) ([]core.Server, error) {
+	service, project, err := g.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]core.Server, 0)
+	err = service.Instances.AggregatedList(project).Pages(ctx, func(page *compute.InstanceAggregatedList) error {
+		for scope, list := range page.Items {
+			if list.Warning != nil {
+				warnGCPScope(ctx, scope, list.Warning.Code, list.Warning.Message)
+			}
+			for _, instance := range list.Instances {
+				// GCE reports a stopped VM as TERMINATED, which janitor uses for one that is gone
+				state := instance.Status
+				if state == "TERMINATED" {
+					state = "STOPPED"
+				}
+				result = append(result, core.Server{
+					VendorID: gcpID(scope, gcpKindInstance, instance.Name),
+					Name:     instance.Name,
+					Age:      gcpAge(ctx, "server", instance.Name, instance.CreationTimestamp),
+					Region:   gcpLocation(scope),
+					State:    state,
+					Tags:     gcpTags(instance.Name, instance.Labels),
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ServerDelete removes the specified VM. A VM with deletion protection is
+// refused by Google and reported as an error; the protection is left in place.
+func (g GoogleCloud) ServerDelete(ctx context.Context, server core.Server) error {
+	service, project, err := g.client(ctx)
+	if err != nil {
+		return err
+	}
+	scopeType, zone, name, err := parseGCPID(server.VendorID, gcpKindInstance)
+	if err != nil {
+		return err
+	}
+	if scopeType != "zones" {
+		return fmt.Errorf("invalid google cloud id %q: servers are always zonal", server.VendorID)
+	}
+	return gcpDeleteResult(service.Instances.Delete(project, zone, name).Context(ctx).Do())
+}
+
+// ServerStop is unsupported on Google Cloud
+func (g GoogleCloud) ServerStop(ctx context.Context, server core.Server) error {
+	return core.ErrUnsupported
+}
+
+// ServerStart is unsupported on Google Cloud
+func (g GoogleCloud) ServerStart(ctx context.Context, server core.Server) error {
+	return core.ErrUnsupported
+}
+
+// LoadBalancersGet is unsupported for now: a Google load balancer is a chain of
+// separate resources, which needs its own grouping before it can be cleaned.
+func (g GoogleCloud) LoadBalancersGet(ctx context.Context, flagMock bool) ([]core.LoadBalancer, error) {
+	return nil, core.ErrUnsupported
+}
+
+// LoadBalancerDelete is unsupported on Google Cloud today
+func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.LoadBalancer) error {
+	return core.ErrUnsupported
+}
+
+// SshKeysGet is unsupported: Cloud 66 puts keys in VM metadata, so they go with the VM.
+func (g GoogleCloud) SshKeysGet(ctx context.Context) ([]core.SshKey, error) {
+	return nil, core.ErrUnsupported
+}
+
+// SshKeyDelete is unsupported on Google Cloud
+func (g GoogleCloud) SshKeyDelete(ctx context.Context, sshKey core.SshKey) error {
+	return core.ErrUnsupported
+}
+
+// VolumesGet returns all zonal and regional disks with attachment status.
+func (g GoogleCloud) VolumesGet(ctx context.Context) ([]core.Volume, error) {
+	service, project, err := g.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]core.Volume, 0)
+	err = service.Disks.AggregatedList(project).Pages(ctx, func(page *compute.DiskAggregatedList) error {
+		for scope, list := range page.Items {
+			if list.Warning != nil {
+				warnGCPScope(ctx, scope, list.Warning.Code, list.Warning.Message)
+			}
+			for _, disk := range list.Disks {
+				result = append(result, core.Volume{
+					VendorID: gcpID(scope, gcpKindDisk, disk.Name),
+					Name:     disk.Name,
+					Age:      gcpAge(ctx, "volume", disk.Name, disk.CreationTimestamp),
+					Region:   gcpLocation(scope),
+					Attached: len(disk.Users) > 0,
+					Tags:     gcpTags(disk.Name, disk.Labels),
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// VolumeDelete removes the specified zonal or regional disk.
+func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error {
+	service, project, err := g.client(ctx)
+	if err != nil {
+		return err
+	}
+	scopeType, location, name, err := parseGCPID(volume.VendorID, gcpKindDisk)
+	if err != nil {
+		return err
+	}
+	if scopeType == "regions" {
+		return gcpDeleteResult(service.RegionDisks.Delete(project, location, name).Context(ctx).Do())
+	}
+	return gcpDeleteResult(service.Disks.Delete(project, location, name).Context(ctx).Do())
+}
+
+// gcpID builds "<scope>/<kind>/<name>" from an aggregated-list key such as
+// "zones/us-central1-a": names are only unique within a scope, so a delete needs both.
+func gcpID(scope, kind, name string) string {
+	return scope + "/" + kind + "/" + name
+}
+
+// parseGCPID is the strict inverse of gcpID: anything unexpected is an error,
+// so a malformed ID can never delete a different resource.
+func parseGCPID(id, kind string) (scopeType, location, name string, err error) {
+	parts := strings.Split(id, "/")
+	if len(parts) != 4 || parts[1] == "" || parts[2] != kind || parts[3] == "" {
+		return "", "", "", fmt.Errorf("invalid google cloud id %q: want <scope>/%s/<name>", id, kind)
+	}
+	if parts[0] != "zones" && parts[0] != "regions" {
+		return "", "", "", fmt.Errorf("invalid google cloud id %q: unknown scope %q", id, parts[0])
+	}
+	return parts[0], parts[1], parts[3], nil
+}
+
+// gcpLocation returns the zone or region name from an aggregated-list key.
+func gcpLocation(scope string) string {
+	return scope[strings.LastIndex(scope, "/")+1:]
+}
+
+// gcpAge returns the age in days, or 0 (which main never deletes) with a
+// warning when the timestamp is missing or malformed.
+func gcpAge(ctx context.Context, what, name, created string) float64 {
+	createdAt, err := time.Parse(time.RFC3339, created)
+	if err != nil {
+		core.Warnf(ctx, "cannot parse creation time %q for %s %q", created, what, name)
+		return 0
+	}
+	return time.Since(createdAt).Hours() / 24.0
+}
+
+// warnGCPScope surfaces a zone or region that could not be listed. Every empty
+// one carries NO_RESULTS_ON_PAGE, which is not a problem.
+func warnGCPScope(ctx context.Context, scope, code, message string) {
+	if code == "NO_RESULTS_ON_PAGE" {
+		return
+	}
+	core.Warnf(ctx, "google cloud listing incomplete for %s: %s %s", scope, code, message)
+}
+
+// gcpTags converts labels to sorted "key=value" tags, plus any marker found in a Cloud 66 name.
+func gcpTags(name string, labels map[string]string) []string {
+	result := make([]string, 0, len(labels))
+	for key, value := range labels {
+		result = append(result, key+"="+value)
+	}
+	// Cloud 66 sets no labels and glues words together (c66<stack><server>-<random>), so
+	// main's word matching misses these; a substring match errs towards keeping the resource
+	if strings.HasPrefix(name, "c66") {
+		for _, marker := range []string{core.TagPermanent, core.TagLong, core.TagSample} {
+			if strings.Contains(name, marker) {
+				result = append(result, core.TagKeyC66Stack+"="+marker)
+			}
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
+// gcpDeleteResult reports a refused request or an operation that has already
+// failed. It does not wait for the operation: whatever is left is retried next run.
+func gcpDeleteResult(operation *compute.Operation, err error) error {
+	if err != nil {
+		return err
+	}
+	if operation.Error == nil {
+		return nil
+	}
+	failures := make([]error, 0, len(operation.Error.Errors))
+	for _, failure := range operation.Error.Errors {
+		failures = append(failures, fmt.Errorf("%s: %s", failure.Code, failure.Message))
+	}
+	return errors.Join(failures...)
+}
+
+// client returns a Compute Engine client and its project. The key must belong to the
+// configured project, so changing only one of them cannot aim deletions somewhere else.
+func (g GoogleCloud) client(ctx context.Context) (*compute.Service, string, error) {
+	project, _ := ctx.Value(core.GCPProjectKey).(string)
+	if project == "" {
+		return nil, "", errors.New("no google cloud project configured")
+	}
+	credentials, _ := ctx.Value(core.GCPCredentialsKey).(string)
+	var key struct {
+		Type      string `json:"type"`
+		ProjectID string `json:"project_id"`
+	}
+	// the parse error is dropped on purpose: it could quote part of the key
+	if json.Unmarshal([]byte(credentials), &key) != nil || key.Type != string(option.ServiceAccount) {
+		return nil, "", errors.New("google cloud credentials are not a service account key in JSON format")
+	}
+	if key.ProjectID != project {
+		return nil, "", fmt.Errorf("google cloud key belongs to project %q, not the configured %q", key.ProjectID, project)
+	}
+
+	opts := []option.ClientOption{
+		option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(credentials)),
+		option.WithScopes(compute.ComputeScope),
+	}
+	// test seam: talk to a local server, without fetching a token
+	if base, ok := ctx.Value(core.GCPBaseURLKey).(string); ok && base != "" {
+		opts = []option.ClientOption{option.WithEndpoint(base), option.WithoutAuthentication()}
+	}
+	service, err := compute.NewService(ctx, opts...)
+	if err != nil {
+		return nil, "", err
+	}
+	return service, project, nil
+}

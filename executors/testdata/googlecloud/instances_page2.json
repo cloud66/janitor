@@ -1,0 +1,21 @@
+{
+  "kind": "compute#instanceAggregatedList",
+  "items": {
+    "zones/europe-west1-b": {
+      "instances": [
+        {
+          "id": "1002",
+          "name": "stopped-vm",
+          "status": "TERMINATED",
+          "creationTimestamp": "2024-01-01T00:00:00.000-08:00"
+        },
+        {
+          "id": "1003",
+          "name": "vm-bad-created",
+          "status": "RUNNING",
+          "creationTimestamp": "not-a-date"
+        }
+      ]
+    }
+  }
+}

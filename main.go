@@ -46,6 +46,7 @@ var (
 	flagAWSSecretAccessKey string
 	flagVultrPat           string
 	flagHetznerPat         string
+	flagGCPProject         string
 )
 
 // requireYesGate returns "" when a delete run may proceed, or the operator-
@@ -83,6 +84,8 @@ func main() {
 	flag.StringVar(&flagAWSSecretAccessKey, "aws-secret-access-key", os.Getenv("JANITOR_AWS_SECRET_ACCESS_KEY"), "AWS Secret Access Key")
 	flag.StringVar(&flagVultrPat, "vultr-pat", os.Getenv("JANITOR_VULTR_PAT"), "Vultr Personal Access Token")
 	flag.StringVar(&flagHetznerPat, "hetzner-pat", os.Getenv("JANITOR_HETZNER_PAT"), "Hetzner Personal Access Token")
+	// the key is env-only: --help and any mistyped flag print flag defaults, so a flag would log it
+	flag.StringVar(&flagGCPProject, "gcp-project", os.Getenv("JANITOR_GCP_PROJECT"), "Google Cloud project to clean. Must match the project of the service account key in JANITOR_GCP_CREDENTIALS")
 	//config
 	flag.BoolVar(&flagMock, "mock", strings.ToLower(os.Getenv("MOCK")) != "false", "Don't actually delete anything, just show what *would* happen")
 	// --yes must be passed explicitly on the command line for any live (non-
@@ -137,12 +140,15 @@ func main() {
 	clouds["aws"] = executors.Aws{}
 	clouds["vultr"] = executors.Vultr{}
 	clouds["hetzner"] = executors.Hetzner{}
+	clouds["googlecloud"] = executors.GoogleCloud{}
 
 	ctx := context.Background()
 	// typed keys for non-AWS executors (go vet SA1029 clean)
 	ctx = context.WithValue(ctx, core.DOPatKey, flagDOPat)
 	ctx = context.WithValue(ctx, core.VultrPatKey, flagVultrPat)
 	ctx = context.WithValue(ctx, core.HetznerPatKey, flagHetznerPat)
+	ctx = context.WithValue(ctx, core.GCPProjectKey, flagGCPProject)
+	ctx = context.WithValue(ctx, core.GCPCredentialsKey, os.Getenv("JANITOR_GCP_CREDENTIALS"))
 	// AWS executor now reads typed ctx keys only (Phase 5 migration complete).
 	ctx = context.WithValue(ctx, core.AWSAccessKeyIDKey, flagAWSAccessKeyID)
 	ctx = context.WithValue(ctx, core.AWSSecretAccessKeyKey, flagAWSSecretAccessKey)

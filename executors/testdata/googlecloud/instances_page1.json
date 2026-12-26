@@ -1,0 +1,23 @@
+{
+  "kind": "compute#instanceAggregatedList",
+  "nextPageToken": "page-2",
+  "items": {
+    "zones/us-central1-a": {
+      "instances": [
+        {
+          "id": "1001",
+          "name": "c66shopweb-abc",
+          "status": "RUNNING",
+          "creationTimestamp": "2024-01-01T00:00:00.000-08:00",
+          "labels": {"team": "core", "env": "test"}
+        }
+      ]
+    },
+    "zones/us-central1-b": {
+      "warning": {"code": "NO_RESULTS_ON_PAGE", "message": "There are no results for scope 'zones/us-central1-b' on this page."}
+    },
+    "zones/europe-west2-c": {
+      "warning": {"code": "UNREACHABLE", "message": "zone is down"}
+    }
+  }
+}
