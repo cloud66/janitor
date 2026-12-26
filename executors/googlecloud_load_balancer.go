@@ -1,0 +1,354 @@
+package executors
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/cloud66/janitor/core"
+	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
+)
+
+// Google has no load balancer resource, only parts that reference each other. Cloud 66 gives
+// the parts of one load balancer a shared name, which also finds what a failed delete left behind.
+var gcpLBPartName = regexp.MustCompile(`^(lb\d+-[a-z]{3})-(?:httprule|httpsrule|httpproxy|httpsproxy|ssl-[a-z]{5}|reservedip|urlmap|service|healthcheck|instancegroup)$`)
+
+// resource kinds of load balancer parts, spelled as they appear in Google resource paths
+const (
+	gcpKindForwardingRule = "forwardingRules"
+	gcpKindHTTPSProxy     = "targetHttpsProxies"
+	gcpKindHTTPProxy      = "targetHttpProxies"
+	gcpKindCertificate    = "sslCertificates"
+	gcpKindAddress        = "addresses"
+	gcpKindURLMap         = "urlMaps"
+	gcpKindBackendService = "backendServices"
+	gcpKindHealthCheck    = "httpHealthChecks"
+	gcpKindInstanceGroup  = "instanceGroups"
+)
+
+// gcpLBDeleteOrder puts users before what they use: Google refuses to delete a part
+// that another one still references.
+var gcpLBDeleteOrder = []string{
+	gcpKindForwardingRule,
+	gcpKindHTTPSProxy,
+	gcpKindHTTPProxy,
+	gcpKindCertificate,
+	gcpKindAddress,
+	gcpKindURLMap,
+	gcpKindBackendService,
+	gcpKindHealthCheck,
+	gcpKindInstanceGroup,
+}
+
+const (
+	// a full delete is about ten operations of a few seconds to a minute each
+	gcpLBDeleteTimeout = 10 * time.Minute
+	// Google may answer a wait early, so pause to avoid a busy loop
+	gcpWaitPause = time.Second
+	// main skips a load balancer with this instance count
+	gcpUnknownCount = -1
+)
+
+// gcpLBPart is one resource of a load balancer.
+type gcpLBPart struct {
+	kind string
+	name string
+	zone string // instance groups only; every other part is global
+}
+
+// gcpLoadBalancer is a load balancer put back together from its parts.
+type gcpLoadBalancer struct {
+	core.LoadBalancer
+	parts  []gcpLBPart
+	groups map[string]bool // paths of the instance groups that hold its servers
+}
+
+// gcpLBListing collects load balancers while their parts are being listed.
+type gcpLBListing struct {
+	balancers  map[string]*gcpLoadBalancer // by shared name
+	groupSizes map[string]int              // by instance group path, for the whole project
+	incomplete bool
+}
+
+// LoadBalancersGet returns the load balancers Cloud 66 created, complete or partly deleted.
+func (g GoogleCloud) LoadBalancersGet(ctx context.Context, flagMock bool) ([]core.LoadBalancer, error) {
+	service, project, err := g.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	balancers, err := listGCPLoadBalancers(ctx, service, project)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]core.LoadBalancer, 0, len(balancers))
+	for _, balancer := range balancers {
+		result = append(result, balancer.LoadBalancer)
+	}
+	return result, nil
+}
+
+// LoadBalancerDelete removes every part of the load balancer and waits for each to be gone.
+func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.LoadBalancer) error {
+	service, project, err := g.client(ctx)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, gcpLBDeleteTimeout)
+	defer cancel()
+
+	// deleting earlier load balancers can take minutes, so check again that no server has joined
+	balancers, err := listGCPLoadBalancers(ctx, service, project)
+	if err != nil {
+		return err
+	}
+	balancer, ok := balancers[loadBalancer.Name]
+	if !ok {
+		return fmt.Errorf("google cloud load balancer %q not found", loadBalancer.Name)
+	}
+	if balancer.InstanceCount == gcpUnknownCount {
+		return fmt.Errorf("not deleting %s: its instance count is now unknown", balancer.Name)
+	}
+	if balancer.InstanceCount > 0 {
+		return fmt.Errorf("not deleting %s: it now has %d instances", balancer.Name, balancer.InstanceCount)
+	}
+
+	var failures []error
+	for _, kind := range gcpLBDeleteOrder {
+		for _, part := range balancer.parts {
+			if part.kind != kind {
+				continue
+			}
+			// keep going after a failure: every part left behind can cost money, the reserved IP above all
+			if err := deleteGCPLBPart(ctx, service, project, part); err != nil {
+				failures = append(failures, fmt.Errorf("%s/%s: %w", part.kind, part.name, err))
+			}
+			if ctx.Err() != nil {
+				return errors.Join(failures...)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// listGCPLoadBalancers lists every kind of part in the project and groups them by shared name.
+func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project string) (map[string]*gcpLoadBalancer, error) {
+	listing := &gcpLBListing{balancers: map[string]*gcpLoadBalancer{}, groupSizes: map[string]int{}}
+
+	err := errors.Join(
+		service.GlobalForwardingRules.List(project).Pages(ctx, func(page *compute.ForwardingRuleList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindForwardingRule, page.Warning.Code, page.Warning.Message)
+			}
+			for _, rule := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindForwardingRule, name: rule.Name}, rule.CreationTimestamp, rule.Labels)
+			}
+			return nil
+		}),
+		service.TargetHttpsProxies.List(project).Pages(ctx, func(page *compute.TargetHttpsProxyList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindHTTPSProxy, page.Warning.Code, page.Warning.Message)
+			}
+			for _, proxy := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindHTTPSProxy, name: proxy.Name}, proxy.CreationTimestamp, nil)
+			}
+			return nil
+		}),
+		service.TargetHttpProxies.List(project).Pages(ctx, func(page *compute.TargetHttpProxyList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindHTTPProxy, page.Warning.Code, page.Warning.Message)
+			}
+			for _, proxy := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindHTTPProxy, name: proxy.Name}, proxy.CreationTimestamp, nil)
+			}
+			return nil
+		}),
+		service.SslCertificates.List(project).Pages(ctx, func(page *compute.SslCertificateList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindCertificate, page.Warning.Code, page.Warning.Message)
+			}
+			for _, certificate := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindCertificate, name: certificate.Name}, certificate.CreationTimestamp, nil)
+			}
+			return nil
+		}),
+		service.GlobalAddresses.List(project).Pages(ctx, func(page *compute.AddressList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindAddress, page.Warning.Code, page.Warning.Message)
+			}
+			for _, address := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindAddress, name: address.Name}, address.CreationTimestamp, address.Labels)
+			}
+			return nil
+		}),
+		service.UrlMaps.List(project).Pages(ctx, func(page *compute.UrlMapList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindURLMap, page.Warning.Code, page.Warning.Message)
+			}
+			for _, urlMap := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindURLMap, name: urlMap.Name}, urlMap.CreationTimestamp, nil)
+			}
+			return nil
+		}),
+		service.BackendServices.List(project).Pages(ctx, func(page *compute.BackendServiceList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindBackendService, page.Warning.Code, page.Warning.Message)
+			}
+			for _, backendService := range page.Items {
+				balancer := listing.add(ctx, gcpLBPart{kind: gcpKindBackendService, name: backendService.Name}, backendService.CreationTimestamp, nil)
+				if balancer == nil {
+					continue
+				}
+				for _, backend := range backendService.Backends {
+					_, path, _ := strings.Cut(backend.Group, "/projects/")
+					balancer.groups[path] = true
+				}
+			}
+			return nil
+		}),
+		service.HttpHealthChecks.List(project).Pages(ctx, func(page *compute.HttpHealthCheckList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindHealthCheck, page.Warning.Code, page.Warning.Message)
+			}
+			for _, healthCheck := range page.Items {
+				listing.add(ctx, gcpLBPart{kind: gcpKindHealthCheck, name: healthCheck.Name}, healthCheck.CreationTimestamp, nil)
+			}
+			return nil
+		}),
+		service.InstanceGroups.AggregatedList(project).Pages(ctx, func(page *compute.InstanceGroupAggregatedList) error {
+			for scope, list := range page.Items {
+				if list.Warning != nil {
+					listing.warn(ctx, scope, list.Warning.Code, list.Warning.Message)
+				}
+				for _, group := range list.InstanceGroups {
+					path := project + "/" + gcpID(scope, gcpKindInstanceGroup, group.Name)
+					listing.groupSizes[path] = int(group.Size)
+					balancer := listing.add(ctx, gcpLBPart{kind: gcpKindInstanceGroup, name: group.Name, zone: gcpLocation(scope)}, group.CreationTimestamp, nil)
+					if balancer != nil {
+						balancer.groups[path] = true
+					}
+				}
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, balancer := range listing.balancers {
+		balancer.InstanceCount = listing.instanceCount(balancer)
+	}
+	return listing.balancers, nil
+}
+
+// add files a part under its load balancer, or returns nil when Cloud 66 did not name it.
+func (l *gcpLBListing) add(ctx context.Context, part gcpLBPart, created string, labels map[string]string) *gcpLoadBalancer {
+	match := gcpLBPartName.FindStringSubmatch(part.name)
+	if match == nil {
+		return nil
+	}
+	name := match[1]
+	age := gcpAge(ctx, "load balancer part", part.name, created)
+
+	balancer, ok := l.balancers[name]
+	if !ok {
+		balancer = &gcpLoadBalancer{
+			LoadBalancer: core.LoadBalancer{Name: name, Age: age, Region: "global", Type: "googlecloud"},
+			groups:       map[string]bool{},
+		}
+		l.balancers[name] = balancer
+	}
+	// the newest part decides, so one with an unknown age (0) keeps the whole load balancer
+	balancer.Age = math.Min(balancer.Age, age)
+	balancer.Tags = append(balancer.Tags, gcpTags(part.name, labels)...)
+	balancer.parts = append(balancer.parts, part)
+	return balancer
+}
+
+// warn surfaces a listing problem. With anything missing, no instance count can be trusted.
+func (l *gcpLBListing) warn(ctx context.Context, scope, code, message string) {
+	if warnGCPScope(ctx, scope, code, message) {
+		l.incomplete = true
+	}
+}
+
+// instanceCount adds up the balancer's instance groups. A group that was not listed makes
+// the count unknown, never zero, because zero means "delete".
+func (l *gcpLBListing) instanceCount(balancer *gcpLoadBalancer) int {
+	if l.incomplete {
+		return gcpUnknownCount
+	}
+	count := 0
+	for path := range balancer.groups {
+		size, ok := l.groupSizes[path]
+		if !ok {
+			return gcpUnknownCount
+		}
+		count += size
+	}
+	return count
+}
+
+// deleteGCPLBPart deletes one part and waits until it is gone, as the next part may be in use by it.
+func deleteGCPLBPart(ctx context.Context, service *compute.Service, project string, part gcpLBPart) error {
+	operation, err := startGCPLBPartDelete(ctx, service, project, part)
+	// a part may already be gone, as Cloud 66 deletes its own load balancers too
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	name := operation.Name
+	for {
+		if part.kind == gcpKindInstanceGroup {
+			operation, err = service.ZoneOperations.Wait(project, part.zone, name).Context(ctx).Do()
+		} else {
+			operation, err = service.GlobalOperations.Wait(project, name).Context(ctx).Do()
+		}
+		if err != nil {
+			return err
+		}
+		if operation.Status == "DONE" {
+			return gcpDeleteResult(operation, nil)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(gcpWaitPause):
+		}
+	}
+}
+
+// startGCPLBPartDelete sends the delete request that matches the part's kind.
+func startGCPLBPartDelete(ctx context.Context, service *compute.Service, project string, part gcpLBPart) (*compute.Operation, error) {
+	switch part.kind {
+	case gcpKindForwardingRule:
+		return service.GlobalForwardingRules.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindHTTPSProxy:
+		return service.TargetHttpsProxies.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindHTTPProxy:
+		return service.TargetHttpProxies.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindCertificate:
+		return service.SslCertificates.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindAddress:
+		return service.GlobalAddresses.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindURLMap:
+		return service.UrlMaps.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindBackendService:
+		return service.BackendServices.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindHealthCheck:
+		return service.HttpHealthChecks.Delete(project, part.name).Context(ctx).Do()
+	case gcpKindInstanceGroup:
+		return service.InstanceGroups.Delete(project, part.zone, part.name).Context(ctx).Do()
+	}
+	return nil, fmt.Errorf("unknown load balancer part %q", part.kind)
+}

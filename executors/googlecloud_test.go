@@ -221,11 +221,14 @@ func TestGoogleCloud_APIErrorsAreReturned(t *testing.T) {
 
 	_, serversErr := GoogleCloud{}.ServersGet(ctx, nil, nil)
 	_, volumesErr := GoogleCloud{}.VolumesGet(ctx)
+	_, loadBalancersErr := GoogleCloud{}.LoadBalancersGet(ctx, false)
 	for call, err := range map[string]error{
-		"ServersGet":   serversErr,
-		"VolumesGet":   volumesErr,
-		"ServerDelete": GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a"}),
-		"VolumeDelete": GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a"}),
+		"ServersGet":         serversErr,
+		"VolumesGet":         volumesErr,
+		"LoadBalancersGet":   loadBalancersErr,
+		"ServerDelete":       GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a"}),
+		"VolumeDelete":       GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a"}),
+		"LoadBalancerDelete": GoogleCloud{}.LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "refused by google") {
 			t.Errorf("%s: want Google's error, got %v", call, err)
@@ -264,6 +267,12 @@ func TestGoogleCloud_ProjectLock(t *testing.T) {
 			if _, err := (GoogleCloud{}).VolumesGet(ctx); err == nil {
 				t.Errorf("VolumesGet: want an error")
 			}
+			if _, err := (GoogleCloud{}).LoadBalancersGet(ctx, false); err == nil {
+				t.Errorf("LoadBalancersGet: want an error")
+			}
+			if err := (GoogleCloud{}).LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}); err == nil {
+				t.Errorf("LoadBalancerDelete: want an error")
+			}
 			if err := (GoogleCloud{}).ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a"}); err == nil {
 				t.Errorf("ServerDelete: want an error")
 			}
@@ -299,9 +308,6 @@ func TestGCPTags_MarkersFromCloud66Names(t *testing.T) {
 
 func TestGoogleCloud_Unsupported(t *testing.T) {
 	ctx := context.Background()
-	if _, err := (GoogleCloud{}).LoadBalancersGet(ctx, true); !errors.Is(err, core.ErrUnsupported) {
-		t.Errorf("LoadBalancersGet: want ErrUnsupported, got %v", err)
-	}
 	if _, err := (GoogleCloud{}).SshKeysGet(ctx); !errors.Is(err, core.ErrUnsupported) {
 		t.Errorf("SshKeysGet: want ErrUnsupported, got %v", err)
 	}

@@ -91,17 +91,6 @@ func (g GoogleCloud) ServerStart(ctx context.Context, server core.Server) error 
 	return core.ErrUnsupported
 }
 
-// LoadBalancersGet is unsupported for now: a Google load balancer is a chain of
-// separate resources, which needs its own grouping before it can be cleaned.
-func (g GoogleCloud) LoadBalancersGet(ctx context.Context, flagMock bool) ([]core.LoadBalancer, error) {
-	return nil, core.ErrUnsupported
-}
-
-// LoadBalancerDelete is unsupported on Google Cloud today
-func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.LoadBalancer) error {
-	return core.ErrUnsupported
-}
-
 // SshKeysGet is unsupported: Cloud 66 puts keys in VM metadata, so they go with the VM.
 func (g GoogleCloud) SshKeysGet(ctx context.Context) ([]core.SshKey, error) {
 	return nil, core.ErrUnsupported
@@ -195,13 +184,14 @@ func gcpAge(ctx context.Context, what, name, created string) float64 {
 	return time.Since(createdAt).Hours() / 24.0
 }
 
-// warnGCPScope surfaces a zone or region that could not be listed. Every empty
-// one carries NO_RESULTS_ON_PAGE, which is not a problem.
-func warnGCPScope(ctx context.Context, scope, code, message string) {
+// warnGCPScope surfaces a listing problem and reports whether results are missing. Every
+// empty zone or region carries NO_RESULTS_ON_PAGE, which is not a problem.
+func warnGCPScope(ctx context.Context, scope, code, message string) bool {
 	if code == "NO_RESULTS_ON_PAGE" {
-		return
+		return false
 	}
 	core.Warnf(ctx, "google cloud listing incomplete for %s: %s %s", scope, code, message)
+	return true
 }
 
 // gcpTags converts labels to sorted "key=value" tags, plus any marker found in a Cloud 66 name.
