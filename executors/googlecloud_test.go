@@ -61,16 +61,25 @@ type gcpReply struct {
 // function lists the calls made so far.
 func newGCPDeleteServer(t *testing.T, get, del gcpReply) (*httptest.Server, func() []string) {
 	t.Helper()
+	return newGCPRecordingServer(t, func(method, _ string) gcpReply {
+		if method == http.MethodDelete {
+			return del
+		}
+		return get
+	})
+}
+
+// newGCPRecordingServer answers with whatever answer returns for a method and path. The
+// returned function lists the calls made so far.
+func newGCPRecordingServer(t *testing.T, answer func(method, path string) gcpReply) (*httptest.Server, func() []string) {
+	t.Helper()
 	var mu sync.Mutex
 	var calls []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
 		mu.Unlock()
-		reply := get
-		if r.Method == http.MethodDelete {
-			reply = del
-		}
+		reply := answer(r.Method, r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(reply.code)
 		w.Write([]byte(reply.body))
@@ -221,6 +230,94 @@ func TestGoogleCloud_Delete_OnlyTheListedResource(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Google deletes an attached disk along with its server when autoDelete is on, so a marker
+// on such a disk has to keep the server too.
+func TestGoogleCloud_ServerDelete_KeepsMarkedDisks(t *testing.T) {
+	const (
+		project  = "/projects/test-project/"
+		server   = testGCPZone + "/instances/vm-a"
+		zonal    = testGCPZone + "/disks/disk-a"
+		second   = testGCPZone + "/disks/disk-b"
+		named    = testGCPZone + "/disks/c66my-permanentweb-abc-disk1"
+		regional = "regions/us-central1/disks/disk-r"
+	)
+	attached := func(source string) string {
+		return `{"type":"PERSISTENT","autoDelete":true,"deviceName":"data","source":"` + source + `"}`
+	}
+	unmarked := gcpReply{200, `{"id":"2001","labels":{"team":"core"}}`}
+	permanent := gcpReply{200, `{"id":"2002","labels":{"keep":"permanent"}}`}
+
+	cases := []struct {
+		name    string
+		disks   string              // the server's attached disks
+		replies map[string]gcpReply // disk path → answer; any other disk is a 404
+		fetched []string
+		wantErr string // empty when the server must be deleted
+	}{
+		{"permanent label", attached(gcpTestURL(zonal)), map[string]gcpReply{zonal: permanent}, []string{zonal}, zonal},
+		{"permanent inside a label value", attached(gcpTestURL(zonal)),
+			map[string]gcpReply{zonal: {200, `{"labels":{"keep":"shop-Permanent"}}`}}, []string{zonal}, zonal},
+		{"sample stack label", attached(gcpTestURL(zonal)),
+			map[string]gcpReply{zonal: {200, `{"labels":{"c66-stack":"sample"}}`}}, []string{zonal}, zonal},
+		{"marker in the name", attached(gcpTestURL(named)), map[string]gcpReply{named: unmarked}, []string{named}, named},
+		{"regional disk", attached(gcpTestURL(regional)), map[string]gcpReply{regional: permanent}, []string{regional}, regional},
+		{"second of two disks", attached(gcpTestURL(zonal)) + "," + attached(gcpTestURL(second)),
+			map[string]gcpReply{zonal: unmarked, second: permanent}, []string{zonal, second}, second},
+		{"disk not found", attached(gcpTestURL(zonal)), nil, []string{zonal}, zonal},
+		{"disk not readable", attached(gcpTestURL(zonal)),
+			map[string]gcpReply{zonal: {403, `{"error":{"code":403,"message":"compute.disks.get is required"}}`}}, []string{zonal}, "compute.disks.get is required"},
+		{"no source", `{"type":"PERSISTENT","autoDelete":true,"deviceName":"data"}`, nil, nil, `"data"`},
+		{"source in another project", attached("https://www.googleapis.com/compute/v1/projects/other-project/" + zonal), nil, nil, "other-project"},
+		{"source without a zone", attached(gcpTestURL("zones//disks/disk-a")), nil, nil, "zones//disks/disk-a"},
+		{"source without a name", attached(gcpTestURL(testGCPZone + "/disks/")), nil, nil, testGCPZone + "/disks/"},
+		{"source in an unknown scope", attached(gcpTestURL("global/x/disks/disk-a")), nil, nil, "global/x/disks/disk-a"},
+		{"source is not a disk", attached(gcpTestURL(testGCPZone + "/images/disk-a")), nil, nil, testGCPZone + "/images/disk-a"},
+
+		{"unmarked disks", attached(gcpTestURL(zonal)) + "," + attached(gcpTestURL(regional)),
+			map[string]gcpReply{zonal: unmarked, regional: unmarked}, []string{zonal, regional}, ""},
+		// long has no effect on disks in main either
+		{"long label", attached(gcpTestURL(zonal)),
+			map[string]gcpReply{zonal: {200, `{"labels":{"keep":"long"}}`}}, []string{zonal}, ""},
+		{"marked disk that outlives the server", `{"type":"PERSISTENT","autoDelete":false,"source":"` + gcpTestURL(zonal) + `"}`,
+			map[string]gcpReply{zonal: permanent}, nil, ""},
+		{"local SSD", `{"type":"SCRATCH","autoDelete":true,"deviceName":"local-ssd-0"}`, nil, nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, calls := newGCPRecordingServer(t, func(method, path string) gcpReply {
+				if method == http.MethodDelete {
+					return gcpReply{200, `{"name":"operation-1","status":"RUNNING"}`}
+				}
+				if path == project+server {
+					return gcpReply{200, `{"id":"1001","disks":[` + tc.disks + `]}`}
+				}
+				if reply, ok := tc.replies[strings.TrimPrefix(path, project)]; ok {
+					return reply
+				}
+				return gcpReply{404, `{"error":{"code":404,"message":"was not found"}}`}
+			})
+
+			err := GoogleCloud{}.ServerDelete(newGCPCtx(ts), core.Server{VendorID: server + "/1001"})
+
+			wantCalls := []string{"GET " + project + server}
+			for _, disk := range tc.fetched {
+				wantCalls = append(wantCalls, "GET "+project+disk)
+			}
+			if tc.wantErr == "" {
+				wantCalls = append(wantCalls, "DELETE "+project+server)
+				if err != nil {
+					t.Errorf("want the server deleted, got %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "not deleting "+server+"/1001") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("want a refusal naming the server and %q, got %v", tc.wantErr, err)
+			}
+			if got := calls(); !reflect.DeepEqual(got, wantCalls) {
+				t.Errorf("want calls %v, got %v", wantCalls, got)
+			}
+		})
 	}
 }
 

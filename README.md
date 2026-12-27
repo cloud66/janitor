@@ -40,6 +40,7 @@ For `sample`, the only label that counts is `c66-stack`.
 
 Cloud 66 drops everything up to the last slash of a stack name, so janitor cannot see the marker of a stack named `permanent/shop`.
 To keep such a stack, put a label with the value `permanent` on its servers and their disks.
+Every server and disk added to that stack later needs the label too.
 
 | Marker | Server | Disk | Load balancer |
 |---|---|---|---|
@@ -48,6 +49,8 @@ To keep such a stack, put a label with the value `permanent` on its servers and 
 | `sample` | kept | kept | no effect |
 
 - **Servers** without a marker are deleted after 0.38 days (about 9 hours). `--max-age-regular` and `--max-age-long` change both limits.
+  janitor also keeps a server when Google would delete a disk along with it that is marked `permanent` or `sample`, or that janitor cannot check.
+  Only a live run checks this: a mock run still shows such a server as deleted.
 - **Disks** are deleted when they are not attached and are older than one hour.
 - **Load balancers** are deleted when they have no servers and are older than one hour. Only those with Cloud 66 part names (`lb<number>-...`) are considered.
 

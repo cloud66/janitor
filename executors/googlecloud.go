@@ -87,6 +87,9 @@ func (g GoogleCloud) ServerDelete(ctx context.Context, server core.Server) error
 	if err := checkGCPUnchanged(server.VendorID, listed, server.Tags, instance.Id, instance.Labels); err != nil {
 		return err
 	}
+	if err := checkGCPDisksDeletable(ctx, service, project, server.VendorID, instance.Disks); err != nil {
+		return err
+	}
 	return gcpDeleteResult(service.Instances.Delete(project, listed.location, listed.name).Context(ctx).Do())
 }
 
@@ -152,12 +155,7 @@ func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error
 	if err != nil {
 		return err
 	}
-	var disk *compute.Disk
-	if listed.scopeType == "regions" {
-		disk, err = service.RegionDisks.Get(project, listed.location, listed.name).Context(ctx).Do()
-	} else {
-		disk, err = service.Disks.Get(project, listed.location, listed.name).Context(ctx).Do()
-	}
+	disk, err := getGCPDisk(ctx, service, project, listed)
 	if err != nil {
 		return fmt.Errorf("not deleting %s: %w", volume.VendorID, err)
 	}
@@ -168,6 +166,59 @@ func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error
 		return gcpDeleteResult(service.RegionDisks.Delete(project, listed.location, listed.name).Context(ctx).Do())
 	}
 	return gcpDeleteResult(service.Disks.Delete(project, listed.location, listed.name).Context(ctx).Do())
+}
+
+// getGCPDisk fetches a zonal or regional disk.
+func getGCPDisk(ctx context.Context, service *compute.Service, project string, disk gcpResource) (*compute.Disk, error) {
+	if disk.scopeType == "regions" {
+		return service.RegionDisks.Get(project, disk.location, disk.name).Context(ctx).Do()
+	}
+	return service.Disks.Get(project, disk.location, disk.name).Context(ctx).Do()
+}
+
+// checkGCPDisksDeletable refuses a server's delete when Google would delete a disk along with it
+// that is marked, or that cannot be checked: main judges the server without looking at its disks.
+func checkGCPDisksDeletable(ctx context.Context, service *compute.Service, project, serverID string, attached []*compute.AttachedDisk) error {
+	for _, attachment := range attached {
+		// a local SSD has no disk resource, so it cannot carry a marker
+		if !attachment.AutoDelete || attachment.Type == "SCRATCH" {
+			continue
+		}
+		source, err := parseGCPDiskSource(attachment.Source, project)
+		if err != nil {
+			return fmt.Errorf("not deleting %s: cannot check disk %q, which would be deleted with it: %w", serverID, attachment.DeviceName, err)
+		}
+		disk, err := getGCPDisk(ctx, service, project, source)
+		if err != nil {
+			return fmt.Errorf("not deleting %s: cannot check disk %s, which would be deleted with it: %w", serverID, attachment.Source, err)
+		}
+		if marker := gcpDiskMarker(source.name, disk.Labels); marker != "" {
+			return fmt.Errorf("not deleting %s: disk %s would be deleted with it and is marked %s", serverID, attachment.Source, marker)
+		}
+	}
+	return nil
+}
+
+// parseGCPDiskSource reads the disk URL of an attachment. The result has no id, because the URL has none.
+func parseGCPDiskSource(source, project string) (gcpResource, error) {
+	parts := strings.Split(gcpPath(source), "/")
+	if len(parts) != 5 || parts[0] != project || (parts[1] != "zones" && parts[1] != "regions") ||
+		parts[2] == "" || parts[3] != gcpKindDisk || parts[4] == "" {
+		return gcpResource{}, fmt.Errorf("its source %q is not a disk in project %q", source, project)
+	}
+	return gcpResource{scopeType: parts[1], location: parts[2], name: parts[4]}, nil
+}
+
+// gcpDiskMarker returns the tag that marks a disk as permanent or sample, or "". It matches wider than
+// main's own rules on purpose: a disk that main would keep must never be missed here.
+func gcpDiskMarker(name string, labels map[string]string) string {
+	for _, tag := range gcpTags(strings.ToLower(name), labels) {
+		lower := strings.ToLower(tag)
+		if strings.Contains(lower, core.TagPermanent) || strings.Contains(lower, core.TagSample) {
+			return tag
+		}
+	}
+	return ""
 }
 
 // gcpID builds "<scope>/<kind>/<name>" from an aggregated-list key such as
