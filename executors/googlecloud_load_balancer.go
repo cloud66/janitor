@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,10 +68,12 @@ type gcpLoadBalancer struct {
 	core.LoadBalancer
 	parts  []gcpLBPart
 	groups map[string]bool // paths of the instance groups that hold its servers
+	links  []string        // paths its parts send traffic to, other than instance groups
 }
 
 // gcpLBListing collects load balancers while their parts are being listed.
 type gcpLBListing struct {
+	project    string
 	balancers  map[string]*gcpLoadBalancer // by shared name
 	groupSizes map[string]int              // by instance group path, for the whole project
 	incomplete bool
@@ -102,7 +105,7 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 	ctx, cancel := context.WithTimeout(ctx, gcpLBDeleteTimeout)
 	defer cancel()
 
-	// deleting earlier load balancers can take minutes, so check again that no server has joined
+	// deleting earlier load balancers can take minutes, so check again what main judged
 	balancers, err := listGCPLoadBalancers(ctx, service, project)
 	if err != nil {
 		return err
@@ -117,6 +120,14 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 	if balancer.InstanceCount > 0 {
 		return fmt.Errorf("not deleting %s: it now has %d instances", balancer.Name, balancer.InstanceCount)
 	}
+	// age only grows, unless a part was added or its timestamp became unusable
+	if balancer.Age < loadBalancer.Age {
+		return fmt.Errorf("not deleting %s: a part is newer than when it was listed, or has no usable creation time", balancer.Name)
+	}
+	// tags follow the order of the parts, which Google does not promise
+	if !slices.Equal(slices.Sorted(slices.Values(balancer.Tags)), slices.Sorted(slices.Values(loadBalancer.Tags))) {
+		return fmt.Errorf("not deleting %s: its tags changed from %v to %v", balancer.Name, loadBalancer.Tags, balancer.Tags)
+	}
 
 	var failures []error
 	for _, kind := range gcpLBDeleteOrder {
@@ -124,12 +135,14 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 			if part.kind != kind {
 				continue
 			}
+			// without an error here, main would report a load balancer with parts left as deleted
+			if ctx.Err() != nil {
+				failures = append(failures, fmt.Errorf("stopped with parts left, the next one is %s/%s: %w", part.kind, part.name, ctx.Err()))
+				return errors.Join(failures...)
+			}
 			// keep going after a failure: every part left behind can cost money, the reserved IP above all
 			if err := deleteGCPLBPart(ctx, service, project, part); err != nil {
 				failures = append(failures, fmt.Errorf("%s/%s: %w", part.kind, part.name, err))
-			}
-			if ctx.Err() != nil {
-				return errors.Join(failures...)
 			}
 		}
 	}
@@ -138,7 +151,7 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 
 // listGCPLoadBalancers lists every kind of part in the project and groups them by shared name.
 func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project string) (map[string]*gcpLoadBalancer, error) {
-	listing := &gcpLBListing{balancers: map[string]*gcpLoadBalancer{}, groupSizes: map[string]int{}}
+	listing := &gcpLBListing{project: project, balancers: map[string]*gcpLoadBalancer{}, groupSizes: map[string]int{}}
 
 	err := errors.Join(
 		service.GlobalForwardingRules.List(project).Pages(ctx, func(page *compute.ForwardingRuleList) error {
@@ -146,7 +159,7 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 				listing.warn(ctx, gcpKindForwardingRule, page.Warning.Code, page.Warning.Message)
 			}
 			for _, rule := range page.Items {
-				listing.add(ctx, gcpLBPart{kind: gcpKindForwardingRule, name: rule.Name}, rule.CreationTimestamp, rule.Labels)
+				listing.add(ctx, gcpLBPart{kind: gcpKindForwardingRule, name: rule.Name}, rule.CreationTimestamp, rule.Labels, rule.Target)
 			}
 			return nil
 		}),
@@ -155,7 +168,7 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 				listing.warn(ctx, gcpKindHTTPSProxy, page.Warning.Code, page.Warning.Message)
 			}
 			for _, proxy := range page.Items {
-				listing.add(ctx, gcpLBPart{kind: gcpKindHTTPSProxy, name: proxy.Name}, proxy.CreationTimestamp, nil)
+				listing.add(ctx, gcpLBPart{kind: gcpKindHTTPSProxy, name: proxy.Name}, proxy.CreationTimestamp, nil, proxy.UrlMap)
 			}
 			return nil
 		}),
@@ -164,7 +177,7 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 				listing.warn(ctx, gcpKindHTTPProxy, page.Warning.Code, page.Warning.Message)
 			}
 			for _, proxy := range page.Items {
-				listing.add(ctx, gcpLBPart{kind: gcpKindHTTPProxy, name: proxy.Name}, proxy.CreationTimestamp, nil)
+				listing.add(ctx, gcpLBPart{kind: gcpKindHTTPProxy, name: proxy.Name}, proxy.CreationTimestamp, nil, proxy.UrlMap)
 			}
 			return nil
 		}),
@@ -191,7 +204,12 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 				listing.warn(ctx, gcpKindURLMap, page.Warning.Code, page.Warning.Message)
 			}
 			for _, urlMap := range page.Items {
-				listing.add(ctx, gcpLBPart{kind: gcpKindURLMap, name: urlMap.Name}, urlMap.CreationTimestamp, nil)
+				link := urlMap.DefaultService
+				// Cloud 66 creates none of these, and they can send traffic anywhere
+				if len(urlMap.HostRules) > 0 || len(urlMap.PathMatchers) > 0 || urlMap.DefaultRouteAction != nil || urlMap.DefaultUrlRedirect != nil {
+					link = ""
+				}
+				listing.add(ctx, gcpLBPart{kind: gcpKindURLMap, name: urlMap.Name}, urlMap.CreationTimestamp, nil, link)
 			}
 			return nil
 		}),
@@ -221,6 +239,12 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 			return nil
 		}),
 		service.InstanceGroups.AggregatedList(project).Pages(ctx, func(page *compute.InstanceGroupAggregatedList) error {
+			if page.Warning != nil {
+				listing.warn(ctx, gcpKindInstanceGroup, page.Warning.Code, page.Warning.Message)
+			}
+			for _, scope := range page.Unreachables {
+				listing.warn(ctx, scope, "UNREACHABLE", "Google could not reach it")
+			}
 			for scope, list := range page.Items {
 				if list.Warning != nil {
 					listing.warn(ctx, scope, list.Warning.Code, list.Warning.Message)
@@ -248,7 +272,8 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 }
 
 // add files a part under its load balancer, or returns nil when Cloud 66 did not name it.
-func (l *gcpLBListing) add(ctx context.Context, part gcpLBPart, created string, labels map[string]string) *gcpLoadBalancer {
+// links are the URLs of the parts it sends traffic to; an empty one makes the instance count unknown.
+func (l *gcpLBListing) add(ctx context.Context, part gcpLBPart, created string, labels map[string]string, links ...string) *gcpLoadBalancer {
 	match := gcpLBPartName.FindStringSubmatch(part.name)
 	if match == nil {
 		return nil
@@ -268,6 +293,10 @@ func (l *gcpLBListing) add(ctx context.Context, part gcpLBPart, created string, 
 	balancer.Age = math.Min(balancer.Age, age)
 	balancer.Tags = append(balancer.Tags, gcpTags(part.name, labels)...)
 	balancer.parts = append(balancer.parts, part)
+	for _, link := range links {
+		_, path, _ := strings.Cut(link, "/projects/")
+		balancer.links = append(balancer.links, path)
+	}
 	return balancer
 }
 
@@ -278,11 +307,20 @@ func (l *gcpLBListing) warn(ctx context.Context, scope, code, message string) {
 	}
 }
 
-// instanceCount adds up the balancer's instance groups. A group that was not listed makes
-// the count unknown, never zero, because zero means "delete".
+// instanceCount adds up the balancer's instance groups. A group that was not listed, or traffic that
+// leaves the balancer's own parts, makes the count unknown, never zero, because zero means "delete".
 func (l *gcpLBListing) instanceCount(balancer *gcpLoadBalancer) int {
 	if l.incomplete {
 		return gcpUnknownCount
+	}
+	own := map[string]bool{}
+	for _, part := range balancer.parts {
+		own[l.project+"/"+gcpID("global", part.kind, part.name)] = true
+	}
+	for _, path := range balancer.links {
+		if !own[path] {
+			return gcpUnknownCount
+		}
 	}
 	count := 0
 	for path := range balancer.groups {
