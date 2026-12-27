@@ -50,6 +50,7 @@ Every server and disk added to that stack later needs the label too.
 
 - **Servers** without a marker are deleted after 0.38 days (about 9 hours). `--max-age-regular` and `--max-age-long` change both limits.
   janitor also keeps a server when Google would delete a disk along with it that is marked `permanent` or `sample`, or that janitor cannot check.
+  For these disks the match is wider than above: `permanent` and `sample` count anywhere in the disk's name or in any label, its key included, so `env=sample` keeps the server.
   Only a live run checks this: a mock run still shows such a server as deleted.
 - **Disks** are deleted when they are not attached and are older than one hour.
 - **Load balancers** are deleted when they have no servers and are older than one hour. Only those with Cloud 66 part names (`lb<number>-...`) are considered.

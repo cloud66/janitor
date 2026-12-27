@@ -212,7 +212,7 @@ func parseGCPDiskSource(source, project string) (gcpResource, error) {
 // gcpDiskMarker returns the tag that marks a disk as permanent or sample, or "". It matches wider than
 // main's own rules on purpose: a disk that main would keep must never be missed here.
 func gcpDiskMarker(name string, labels map[string]string) string {
-	for _, tag := range gcpTags(strings.ToLower(name), labels) {
+	for _, tag := range gcpTags(name, labels) {
 		lower := strings.ToLower(tag)
 		if strings.Contains(lower, core.TagPermanent) || strings.Contains(lower, core.TagSample) {
 			return tag
