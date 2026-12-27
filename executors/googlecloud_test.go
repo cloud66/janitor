@@ -3,9 +3,17 @@ package executors
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -44,6 +52,37 @@ func newGCPPagedServer(t *testing.T, path, page1, page2 string) *httptest.Server
 	return ts
 }
 
+type gcpReply struct {
+	code int
+	body string
+}
+
+// newGCPDeleteServer answers every GET and DELETE with the given reply. The returned
+// function lists the calls made so far.
+func newGCPDeleteServer(t *testing.T, get, del gcpReply) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var calls []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		reply := get
+		if r.Method == http.MethodDelete {
+			reply = del
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(reply.code)
+		w.Write([]byte(reply.body))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), calls...)
+	}
+}
+
 func TestGoogleCloud_ServersGet(t *testing.T) {
 	ts := newGCPPagedServer(t, "/projects/test-project/aggregated/instances",
 		"googlecloud/instances_page1.json", "googlecloud/instances_page2.json")
@@ -63,7 +102,7 @@ func TestGoogleCloud_ServersGet(t *testing.T) {
 	}
 
 	running := byName["c66shopweb-abc"]
-	if running.VendorID != "zones/us-central1-a/instances/c66shopweb-abc" {
+	if running.VendorID != "zones/us-central1-a/instances/c66shopweb-abc/1001" {
 		t.Errorf("unexpected VendorID %q", running.VendorID)
 	}
 	if running.Region != "us-central1-a" || running.State != "RUNNING" || running.Age <= 0 {
@@ -118,11 +157,11 @@ func TestGoogleCloud_VolumesGet(t *testing.T) {
 	if orphan.Attached || orphan.Age <= 0 {
 		t.Errorf("want an unattached disk with an age, got %+v", orphan)
 	}
-	if orphan.VendorID != "zones/us-central1-a/disks/orphan-disk" || orphan.Region != "us-central1-a" {
+	if orphan.VendorID != "zones/us-central1-a/disks/orphan-disk/2002" || orphan.Region != "us-central1-a" {
 		t.Errorf("unexpected VendorID/Region: %+v", orphan)
 	}
 	regional := byName["regional-disk"]
-	if regional.VendorID != "regions/us-central1/disks/regional-disk" || regional.Region != "us-central1" {
+	if regional.VendorID != "regions/us-central1/disks/regional-disk/2003" || regional.Region != "us-central1" {
 		t.Errorf("unexpected regional VendorID/Region: %+v", regional)
 	}
 	if got := byName["disk-no-created"].Age; got != 0 {
@@ -133,38 +172,55 @@ func TestGoogleCloud_VolumesGet(t *testing.T) {
 	}
 }
 
-func TestGoogleCloud_Delete_Paths(t *testing.T) {
-	var mu sync.Mutex
-	var got []string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		got = append(got, r.Method+" "+r.URL.Path)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"name":"operation-1","status":"RUNNING"}`))
-	}))
-	defer ts.Close()
-	ctx := newGCPCtx(ts)
+// a name can be reused between the listing and the delete, so the resource must still
+// be the listed one, with the tags that main judged.
+func TestGoogleCloud_Delete_OnlyTheListedResource(t *testing.T) {
+	deleteServer := func(ctx context.Context, vendorID string, tags []string) error {
+		return GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: vendorID, Tags: tags})
+	}
+	deleteVolume := func(ctx context.Context, vendorID string, tags []string) error {
+		return GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: vendorID, Tags: tags})
+	}
+	resources := []struct {
+		name, path string
+		delete     func(ctx context.Context, vendorID string, tags []string) error
+	}{
+		{"server", "zones/us-central1-a/instances/vm-a", deleteServer},
+		{"zonal disk", "zones/us-central1-a/disks/disk-a", deleteVolume},
+		{"regional disk", "regions/us-central1/disks/disk-b", deleteVolume},
+	}
+	cases := []struct {
+		name    string
+		current gcpReply
+		wantErr string // empty when the resource must be deleted
+	}{
+		{"unchanged", gcpReply{200, `{"id":"1001","labels":{"team":"core","env":"test"}}`}, ""},
+		{"recreated under the same name", gcpReply{200, `{"id":"1002","labels":{"team":"core","env":"test"}}`}, "1002"},
+		{"label added", gcpReply{200, `{"id":"1001","labels":{"team":"core","env":"test","keep":"permanent"}}`}, "keep=permanent"},
+		{"already gone", gcpReply{404, `{"error":{"code":404,"message":"was not found"}}`}, "was not found"},
+	}
+	for _, resource := range resources {
+		for _, tc := range cases {
+			t.Run(resource.name+"/"+tc.name, func(t *testing.T) {
+				ts, calls := newGCPDeleteServer(t, tc.current, gcpReply{200, `{"name":"operation-1","status":"RUNNING"}`})
+				vendorID := resource.path + "/1001"
 
-	if err := (GoogleCloud{}).ServerDelete(ctx, core.Server{VendorID: "zones/us-central1-a/instances/vm-a"}); err != nil {
-		t.Errorf("ServerDelete: %v", err)
-	}
-	if err := (GoogleCloud{}).VolumeDelete(ctx, core.Volume{VendorID: "zones/us-central1-a/disks/disk-a"}); err != nil {
-		t.Errorf("zonal VolumeDelete: %v", err)
-	}
-	if err := (GoogleCloud{}).VolumeDelete(ctx, core.Volume{VendorID: "regions/us-central1/disks/disk-b"}); err != nil {
-		t.Errorf("regional VolumeDelete: %v", err)
-	}
+				err := resource.delete(newGCPCtx(ts), vendorID, []string{"env=test", "team=core"})
 
-	want := []string{
-		"DELETE /projects/test-project/zones/us-central1-a/instances/vm-a",
-		"DELETE /projects/test-project/zones/us-central1-a/disks/disk-a",
-		"DELETE /projects/test-project/regions/us-central1/disks/disk-b",
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("want calls %v, got %v", want, got)
+				wantCalls := []string{"GET /projects/test-project/" + resource.path}
+				if tc.wantErr == "" {
+					wantCalls = append(wantCalls, "DELETE /projects/test-project/"+resource.path)
+					if err != nil {
+						t.Errorf("want the resource deleted, got %v", err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), "not deleting "+vendorID) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("want a refusal naming %q and %q, got %v", vendorID, tc.wantErr, err)
+				}
+				if got := calls(); !reflect.DeepEqual(got, wantCalls) {
+					t.Errorf("want calls %v, got %v", wantCalls, got)
+				}
+			})
+		}
 	}
 }
 
@@ -178,15 +234,22 @@ func TestGoogleCloud_Delete_MalformedIDMakesNoCall(t *testing.T) {
 	ctx := newGCPCtx(ts)
 
 	for _, bad := range []string{
-		"", "vm-a", "zones/us-central1-a/instances/", "zones//instances/vm-a",
-		"zones/us-central1-a/disks/disk-a", "regions/us-central1/instances/vm-a",
-		"zones/us-central1-a/instances/vm-a/extra",
+		"", "vm-a", "zones/us-central1-a/instances//1001", "zones//instances/vm-a/1001",
+		"zones/us-central1-a/disks/disk-a/1001", "regions/us-central1/instances/vm-a/1001",
+		"zones/us-central1-a/instances/vm-a/1001/extra",
+		"zones/us-central1-a/instances/vm-a", "zones/us-central1-a/instances/vm-a/",
+		"zones/us-central1-a/instances/vm-a/0", "zones/us-central1-a/instances/vm-a/-1",
+		"zones/us-central1-a/instances/vm-a/1001x",
 	} {
 		if err := (GoogleCloud{}).ServerDelete(ctx, core.Server{VendorID: bad}); err == nil {
 			t.Errorf("ServerDelete(%q): want an error", bad)
 		}
 	}
-	for _, bad := range []string{"", "disk-a", "global/x/disks/disk-a", "zones/us-central1-a/instances/vm-a"} {
+	for _, bad := range []string{
+		"", "disk-a", "global/x/disks/disk-a/2001", "zones/us-central1-a/instances/vm-a/1001",
+		"zones/us-central1-a/disks/disk-a", "zones/us-central1-a/disks/disk-a/0",
+		"regions/us-central1/disks/disk-b/0", "regions/us-central1/disks/disk-b/abc",
+	} {
 		if err := (GoogleCloud{}).VolumeDelete(ctx, core.Volume{VendorID: bad}); err == nil {
 			t.Errorf("VolumeDelete(%q): want an error", bad)
 		}
@@ -196,20 +259,34 @@ func TestGoogleCloud_Delete_MalformedIDMakesNoCall(t *testing.T) {
 	}
 }
 
-func TestGoogleCloud_Delete_SurfacesOperationError(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"name":"operation-1","status":"DONE","error":{"errors":[{"code":"RESOURCE_IN_USE","message":"disk is busy"}]}}`))
-	}))
-	defer ts.Close()
-
-	err := GoogleCloud{}.VolumeDelete(newGCPCtx(ts), core.Volume{VendorID: "zones/us-central1-a/disks/disk-a"})
-	if err == nil || !strings.Contains(err.Error(), "disk is busy") {
-		t.Errorf("want the operation's error, got %v", err)
+func TestGoogleCloud_Delete_SurfacesRefusal(t *testing.T) {
+	cases := []struct {
+		name  string
+		reply gcpReply
+		want  string
+	}{
+		{"deletion protection", gcpReply{400, `{"error":{"code":400,"message":"resource is protected"}}`}, "resource is protected"},
+		{"failed operation", gcpReply{200, `{"status":"DONE","error":{"errors":[{"code":"RESOURCE_IN_USE","message":"disk is busy"}]}}`}, "disk is busy"},
+		{"failed operation without details", gcpReply{200, `{"name":"operation-1","status":"DONE","error":{}}`}, "operation-1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, _ := newGCPDeleteServer(t, gcpReply{200, `{"id":"1001"}`}, tc.reply)
+			ctx := newGCPCtx(ts)
+			for call, err := range map[string]error{
+				"ServerDelete":          GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a/1001"}),
+				"zonal VolumeDelete":    GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a/1001"}),
+				"regional VolumeDelete": GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "regions/r/disks/disk-b/1001"}),
+			} {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s: want an error containing %q, got %v", call, tc.want, err)
+				}
+			}
+		})
 	}
 }
 
-// covers deletion protection, which Google refuses with a 400, and failed listings.
+// covers failed listings and a failed check before a delete.
 func TestGoogleCloud_APIErrorsAreReturned(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -226,8 +303,8 @@ func TestGoogleCloud_APIErrorsAreReturned(t *testing.T) {
 		"ServersGet":         serversErr,
 		"VolumesGet":         volumesErr,
 		"LoadBalancersGet":   loadBalancersErr,
-		"ServerDelete":       GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a"}),
-		"VolumeDelete":       GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a"}),
+		"ServerDelete":       GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a/1001"}),
+		"VolumeDelete":       GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a/2001"}),
 		"LoadBalancerDelete": GoogleCloud{}.LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "refused by google") {
@@ -247,42 +324,116 @@ func TestGoogleCloud_ProjectLock(t *testing.T) {
 	defer ts.Close()
 
 	cases := []struct {
-		name, project, credentials string
+		name, project, credentials, want string
 	}{
-		{"no project", "", testGCPCredentials},
-		{"no credentials", "test-project", ""},
-		{"credentials are not JSON", "test-project", "nope"},
-		{"credentials without a project", "test-project", `{"type":"service_account"}`},
-		{"key belongs to another project", "test-project", `{"type":"service_account","project_id":"other-project"}`},
-		{"not a service account key", "test-project", `{"type":"authorized_user","project_id":"test-project"}`},
+		{"no project", "", testGCPCredentials, "no google cloud project configured"},
+		{"no credentials", "test-project", "", "not a service account key"},
+		{"credentials are not JSON", "test-project", "nope", "not a service account key"},
+		{"credentials without a project", "test-project", `{"type":"service_account"}`, `key belongs to project ""`},
+		{"key belongs to another project", "test-project", `{"type":"service_account","project_id":"other-project"}`, `key belongs to project "other-project"`},
+		{"not a service account key", "test-project", `{"type":"authorized_user","project_id":"test-project"}`, "not a service account key"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.WithValue(newGCPCtx(ts), core.GCPProjectKey, tc.project)
 			ctx = context.WithValue(ctx, core.GCPCredentialsKey, tc.credentials)
 
-			if _, err := (GoogleCloud{}).ServersGet(ctx, nil, nil); err == nil {
-				t.Errorf("ServersGet: want an error")
-			}
-			if _, err := (GoogleCloud{}).VolumesGet(ctx); err == nil {
-				t.Errorf("VolumesGet: want an error")
-			}
-			if _, err := (GoogleCloud{}).LoadBalancersGet(ctx, false); err == nil {
-				t.Errorf("LoadBalancersGet: want an error")
-			}
-			if err := (GoogleCloud{}).LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}); err == nil {
-				t.Errorf("LoadBalancerDelete: want an error")
-			}
-			if err := (GoogleCloud{}).ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a"}); err == nil {
-				t.Errorf("ServerDelete: want an error")
-			}
-			if err := (GoogleCloud{}).VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a"}); err == nil {
-				t.Errorf("VolumeDelete: want an error")
+			_, serversErr := GoogleCloud{}.ServersGet(ctx, nil, nil)
+			_, volumesErr := GoogleCloud{}.VolumesGet(ctx)
+			_, loadBalancersErr := GoogleCloud{}.LoadBalancersGet(ctx, false)
+			for call, err := range map[string]error{
+				"ServersGet":         serversErr,
+				"VolumesGet":         volumesErr,
+				"LoadBalancersGet":   loadBalancersErr,
+				"ServerDelete":       GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a/1001"}),
+				"VolumeDelete":       GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a/2001"}),
+				"LoadBalancerDelete": GoogleCloud{}.LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}),
+			} {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s: want an error containing %q, got %v", call, tc.want, err)
+				}
 			}
 		})
 	}
 	if atomic.LoadInt32(&calls) != 0 {
 		t.Errorf("a failed lock must not reach the API, got %d calls", calls)
+	}
+}
+
+// newGCPServiceAccountKey returns a complete key in JSON format that asks tokenURL for its tokens.
+func newGCPServiceAccountKey(t *testing.T, email, tokenURL string) []byte {
+	t.Helper()
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		t.Fatalf("encode private key: %v", err)
+	}
+	key, err := json.Marshal(map[string]string{
+		"type":         "service_account",
+		"project_id":   "test-project",
+		"client_email": email,
+		"private_key":  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"token_uri":    tokenURL,
+	})
+	if err != nil {
+		t.Fatalf("encode key file: %v", err)
+	}
+	return key
+}
+
+// every other test replaces the real client options, so this one runs without the base URL
+// and stops at the token request, before anything can be sent to Google.
+func TestGoogleCloud_AuthenticatesWithTheConfiguredKey(t *testing.T) {
+	assertions := make(chan string, 10)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertions <- r.FormValue("assertion")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":"invalid_grant"}`))
+	}))
+	defer ts.Close()
+
+	// stands in for the machine's own Google login, which a client without the configured key falls back to
+	ambientKey := filepath.Join(t.TempDir(), "ambient.json")
+	if err := os.WriteFile(ambientKey, newGCPServiceAccountKey(t, "ambient@example.com", ts.URL), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", ambientKey)
+	// any other domain skips the token request and would go straight to the API
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "googleapis.com")
+
+	ctx := context.WithValue(context.Background(), core.GCPProjectKey, "test-project")
+	ctx = context.WithValue(ctx, core.GCPCredentialsKey, string(newGCPServiceAccountKey(t, "configured@example.com", ts.URL)))
+	if _, err := (GoogleCloud{}).ServersGet(ctx, nil, nil); err == nil {
+		t.Errorf("want the refused token request as an error")
+	}
+
+	if len(assertions) == 0 {
+		t.Fatalf("want a token request, got none")
+	}
+	parts := strings.Split(<-assertions, ".")
+	if len(parts) != 3 {
+		t.Fatalf("want a signed JWT with 3 parts, got %d", len(parts))
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode JWT payload: %v", err)
+	}
+	var claims struct {
+		Issuer string `json:"iss"`
+		Scope  string `json:"scope"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatalf("parse JWT claims: %v", err)
+	}
+	if claims.Issuer != "configured@example.com" {
+		t.Errorf("want the configured key's identity, got %q", claims.Issuer)
+	}
+	if want := "https://www.googleapis.com/auth/compute"; claims.Scope != want {
+		t.Errorf("want only scope %q, got %q", want, claims.Scope)
 	}
 }
 
@@ -295,9 +446,12 @@ func TestGCPTags_MarkersFromCloud66Names(t *testing.T) {
 		{"c66my-permanentweb-abc", []string{"C66-STACK=permanent"}},
 		{"c66rails-sampleweb-abc-disk1", []string{"C66-STACK=sample"}},
 		{"c66longtestweb-abc", []string{"C66-STACK=long"}},
+		// a stack named "team/my-permanent" loses everything up to the slash, the c66 prefix included
+		{"my-permanentweb-abc", []string{"C66-STACK=permanent"}},
+		// an accidental match only keeps a resource longer, which is accepted
+		{"supermanent-vm", []string{"C66-STACK=permanent"}},
 		{"c66shopweb-abc", []string{}},
-		// only Cloud 66 names glue words together, so others keep main's stricter word matching
-		{"supermanent-vm", []string{}},
+		{"shopweb-abc", []string{}},
 	}
 	for _, tc := range cases {
 		if got := gcpTags(tc.name, nil); !reflect.DeepEqual(got, tc.want) {

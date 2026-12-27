@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,7 +49,7 @@ func (g GoogleCloud) ServersGet(ctx context.Context, vendorIDs []string, regions
 					state = "STOPPED"
 				}
 				result = append(result, core.Server{
-					VendorID: gcpID(scope, gcpKindInstance, instance.Name),
+					VendorID: gcpVendorID(scope, gcpKindInstance, instance.Name, instance.Id),
 					Name:     instance.Name,
 					Age:      gcpAge(ctx, "server", instance.Name, instance.CreationTimestamp),
 					Region:   gcpLocation(scope),
@@ -71,14 +73,21 @@ func (g GoogleCloud) ServerDelete(ctx context.Context, server core.Server) error
 	if err != nil {
 		return err
 	}
-	scopeType, zone, name, err := parseGCPID(server.VendorID, gcpKindInstance)
+	listed, err := parseGCPID(server.VendorID, gcpKindInstance)
 	if err != nil {
 		return err
 	}
-	if scopeType != "zones" {
+	if listed.scopeType != "zones" {
 		return fmt.Errorf("invalid google cloud id %q: servers are always zonal", server.VendorID)
 	}
-	return gcpDeleteResult(service.Instances.Delete(project, zone, name).Context(ctx).Do())
+	instance, err := service.Instances.Get(project, listed.location, listed.name).Context(ctx).Do()
+	if err != nil {
+		return fmt.Errorf("not deleting %s: %w", server.VendorID, err)
+	}
+	if err := checkGCPUnchanged(server.VendorID, listed, server.Tags, instance.Id, instance.Labels); err != nil {
+		return err
+	}
+	return gcpDeleteResult(service.Instances.Delete(project, listed.location, listed.name).Context(ctx).Do())
 }
 
 // ServerStop is unsupported on Google Cloud
@@ -116,7 +125,7 @@ func (g GoogleCloud) VolumesGet(ctx context.Context) ([]core.Volume, error) {
 			}
 			for _, disk := range list.Disks {
 				result = append(result, core.Volume{
-					VendorID: gcpID(scope, gcpKindDisk, disk.Name),
+					VendorID: gcpVendorID(scope, gcpKindDisk, disk.Name, disk.Id),
 					Name:     disk.Name,
 					Age:      gcpAge(ctx, "volume", disk.Name, disk.CreationTimestamp),
 					Region:   gcpLocation(scope),
@@ -139,14 +148,26 @@ func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error
 	if err != nil {
 		return err
 	}
-	scopeType, location, name, err := parseGCPID(volume.VendorID, gcpKindDisk)
+	listed, err := parseGCPID(volume.VendorID, gcpKindDisk)
 	if err != nil {
 		return err
 	}
-	if scopeType == "regions" {
-		return gcpDeleteResult(service.RegionDisks.Delete(project, location, name).Context(ctx).Do())
+	var disk *compute.Disk
+	if listed.scopeType == "regions" {
+		disk, err = service.RegionDisks.Get(project, listed.location, listed.name).Context(ctx).Do()
+	} else {
+		disk, err = service.Disks.Get(project, listed.location, listed.name).Context(ctx).Do()
 	}
-	return gcpDeleteResult(service.Disks.Delete(project, location, name).Context(ctx).Do())
+	if err != nil {
+		return fmt.Errorf("not deleting %s: %w", volume.VendorID, err)
+	}
+	if err := checkGCPUnchanged(volume.VendorID, listed, volume.Tags, disk.Id, disk.Labels); err != nil {
+		return err
+	}
+	if listed.scopeType == "regions" {
+		return gcpDeleteResult(service.RegionDisks.Delete(project, listed.location, listed.name).Context(ctx).Do())
+	}
+	return gcpDeleteResult(service.Disks.Delete(project, listed.location, listed.name).Context(ctx).Do())
 }
 
 // gcpID builds "<scope>/<kind>/<name>" from an aggregated-list key such as
@@ -155,17 +176,48 @@ func gcpID(scope, kind, name string) string {
 	return scope + "/" + kind + "/" + name
 }
 
-// parseGCPID is the strict inverse of gcpID: anything unexpected is an error,
+// gcpVendorID appends Google's numeric ID to gcpID: a name can be reused by a new
+// resource, the number cannot.
+func gcpVendorID(scope, kind, name string, id uint64) string {
+	return gcpID(scope, kind, name) + "/" + strconv.FormatUint(id, 10)
+}
+
+// gcpResource is a parsed VendorID of a server or disk.
+type gcpResource struct {
+	scopeType string // "zones" or "regions"
+	location  string
+	name      string
+	id        uint64
+}
+
+// parseGCPID is the strict inverse of gcpVendorID: anything unexpected is an error,
 // so a malformed ID can never delete a different resource.
-func parseGCPID(id, kind string) (scopeType, location, name string, err error) {
-	parts := strings.Split(id, "/")
-	if len(parts) != 4 || parts[1] == "" || parts[2] != kind || parts[3] == "" {
-		return "", "", "", fmt.Errorf("invalid google cloud id %q: want <scope>/%s/<name>", id, kind)
+func parseGCPID(vendorID, kind string) (gcpResource, error) {
+	parts := strings.Split(vendorID, "/")
+	if len(parts) != 5 || parts[1] == "" || parts[2] != kind || parts[3] == "" {
+		return gcpResource{}, fmt.Errorf("invalid google cloud id %q: want <scope>/%s/<name>/<number>", vendorID, kind)
 	}
 	if parts[0] != "zones" && parts[0] != "regions" {
-		return "", "", "", fmt.Errorf("invalid google cloud id %q: unknown scope %q", id, parts[0])
+		return gcpResource{}, fmt.Errorf("invalid google cloud id %q: unknown scope %q", vendorID, parts[0])
 	}
-	return parts[0], parts[1], parts[3], nil
+	// 0 means that the listing had no ID, so nothing could prove what gets deleted
+	id, err := strconv.ParseUint(parts[4], 10, 64)
+	if err != nil || id == 0 {
+		return gcpResource{}, fmt.Errorf("invalid google cloud id %q: %q is not a positive number", vendorID, parts[4])
+	}
+	return gcpResource{scopeType: parts[0], location: parts[1], name: parts[3], id: id}, nil
+}
+
+// checkGCPUnchanged refuses a delete when the resource is no longer the one that main judged:
+// deletes go by name, and earlier ones can take long enough for a name to be reused.
+func checkGCPUnchanged(vendorID string, listed gcpResource, listedTags []string, currentID uint64, currentLabels map[string]string) error {
+	if currentID != listed.id {
+		return fmt.Errorf("not deleting %s: its name now belongs to another resource, with id %d", vendorID, currentID)
+	}
+	if currentTags := gcpTags(listed.name, currentLabels); !slices.Equal(currentTags, listedTags) {
+		return fmt.Errorf("not deleting %s: its tags changed from %v to %v", vendorID, listedTags, currentTags)
+	}
+	return nil
 }
 
 // gcpLocation returns the zone or region name from an aggregated-list key.
@@ -194,19 +246,17 @@ func warnGCPScope(ctx context.Context, scope, code, message string) bool {
 	return true
 }
 
-// gcpTags converts labels to sorted "key=value" tags, plus any marker found in a Cloud 66 name.
+// gcpTags converts labels to sorted "key=value" tags, plus any marker found in the name.
 func gcpTags(name string, labels map[string]string) []string {
 	result := make([]string, 0, len(labels))
 	for key, value := range labels {
 		result = append(result, key+"="+value)
 	}
-	// Cloud 66 sets no labels and glues words together (c66<stack><server>-<random>), so
-	// main's word matching misses these; a substring match errs towards keeping the resource
-	if strings.HasPrefix(name, "c66") {
-		for _, marker := range []string{core.TagPermanent, core.TagLong, core.TagSample} {
-			if strings.Contains(name, marker) {
-				result = append(result, core.TagKeyC66Stack+"="+marker)
-			}
+	// Cloud 66 glues words together (c66<stack><server>-<random>), so main's word matching misses these.
+	// a stack name with a slash even loses the c66 prefix, so scan every name and err towards keeping
+	for _, marker := range []string{core.TagPermanent, core.TagLong, core.TagSample} {
+		if strings.Contains(name, marker) {
+			result = append(result, core.TagKeyC66Stack+"="+marker)
 		}
 	}
 	sort.Strings(result)
@@ -221,6 +271,10 @@ func gcpDeleteResult(operation *compute.Operation, err error) error {
 	}
 	if operation.Error == nil {
 		return nil
+	}
+	// joining an empty list gives nil, which would report the failure as a success
+	if len(operation.Error.Errors) == 0 {
+		return fmt.Errorf("google cloud operation %q failed without details", operation.Name)
 	}
 	failures := make([]error, 0, len(operation.Error.Errors))
 	for _, failure := range operation.Error.Errors {
