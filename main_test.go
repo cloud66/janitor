@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"flag"
 	"strings"
 	"testing"
 
@@ -70,6 +71,92 @@ func TestRequireYesGate(t *testing.T) {
 			}
 			if refused && !strings.Contains(msg, "--yes") {
 				t.Errorf("refusal message must mention --yes flag, got %q", msg)
+			}
+		})
+	}
+}
+
+// --- credential flag tests ---
+
+// credentialCases is written out rather than derived from credentialFlags, so
+// that a flag paired with another cloud's variable fails.
+var credentialCases = []struct {
+	name  string
+	env   string
+	value *string
+}{
+	{"do-pat", "JANITOR_DO_PAT", &flagDOPat},
+	{"aws-access-key-id", "JANITOR_AWS_ACCESS_KEY_ID", &flagAWSAccessKeyID},
+	{"aws-secret-access-key", "JANITOR_AWS_SECRET_ACCESS_KEY", &flagAWSSecretAccessKey},
+	{"vultr-pat", "JANITOR_VULTR_PAT", &flagVultrPat},
+	{"hetzner-pat", "JANITOR_HETZNER_PAT", &flagHetznerPat},
+}
+
+// parseCredentials sets every credential variable to "env-<flag name>", parses
+// args like main() does, and returns the parse error and the usage text.
+func parseCredentials(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	for _, tt := range credentialCases {
+		value, prev := tt.value, *tt.value
+		t.Cleanup(func() { *value = prev })
+		t.Setenv(tt.env, "env-"+tt.name)
+	}
+	usage := &bytes.Buffer{}
+	fs := flag.NewFlagSet("janitor", flag.ContinueOnError)
+	fs.SetOutput(usage)
+	registerCredentialFlags(fs)
+	err := fs.Parse(args)
+	fillCredentialsFromEnv()
+	return usage.String(), err
+}
+
+func TestCredentialFlags_UsageHidesSecrets(t *testing.T) {
+	for _, arg := range []string{"--actoin=delete", "--help"} {
+		t.Run(arg, func(t *testing.T) {
+			usage, err := parseCredentials(t, arg)
+			if err == nil {
+				t.Fatalf("%s must stop parsing and print the usage text", arg)
+			}
+			for _, tt := range credentialCases {
+				if strings.Contains(usage, "env-"+tt.name) {
+					t.Errorf("usage text prints the value of %s", tt.env)
+				}
+				if !strings.Contains(usage, tt.env) {
+					t.Errorf("usage text must name %s", tt.env)
+				}
+			}
+			if t.Failed() {
+				t.Logf("usage text:\n%s", usage)
+			}
+		})
+	}
+}
+
+func TestCredentialFlags_FallBackToEnv(t *testing.T) {
+	if _, err := parseCredentials(t); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range credentialCases {
+		if want := "env-" + tt.name; *tt.value != want {
+			t.Errorf("--%s = %q, want %q from %s", tt.name, *tt.value, want, tt.env)
+		}
+	}
+}
+
+func TestCredentialFlags_CommandLineWins(t *testing.T) {
+	for _, given := range credentialCases {
+		t.Run(given.name, func(t *testing.T) {
+			if _, err := parseCredentials(t, "--"+given.name+"=cli-value"); err != nil {
+				t.Fatal(err)
+			}
+			for _, tt := range credentialCases {
+				want := "env-" + tt.name
+				if tt.name == given.name {
+					want = "cli-value"
+				}
+				if *tt.value != want {
+					t.Errorf("--%s = %q, want %q", tt.name, *tt.value, want)
+				}
 			}
 		})
 	}

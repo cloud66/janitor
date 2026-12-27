@@ -49,6 +49,39 @@ var (
 	flagGCPProject         string
 )
 
+// credentialFlags pairs each secret's flag with the environment variable that
+// supplies it when the flag is not given.
+var credentialFlags = []struct {
+	value       *string
+	name        string
+	env         string
+	description string
+}{
+	{&flagDOPat, "do-pat", "JANITOR_DO_PAT", "DigitalOcean Personal Access Token"},
+	{&flagAWSAccessKeyID, "aws-access-key-id", "JANITOR_AWS_ACCESS_KEY_ID", "AWS Access Key ID"},
+	{&flagAWSSecretAccessKey, "aws-secret-access-key", "JANITOR_AWS_SECRET_ACCESS_KEY", "AWS Secret Access Key"},
+	{&flagVultrPat, "vultr-pat", "JANITOR_VULTR_PAT", "Vultr Personal Access Token"},
+	{&flagHetznerPat, "hetzner-pat", "JANITOR_HETZNER_PAT", "Hetzner Personal Access Token"},
+}
+
+// registerCredentialFlags leaves the defaults empty: --help and any mistyped
+// flag print them, which would write the secrets to the job's log.
+func registerCredentialFlags(fs *flag.FlagSet) {
+	for _, credential := range credentialFlags {
+		fs.StringVar(credential.value, credential.name, "", credential.description+" (or set "+credential.env+")")
+	}
+}
+
+// fillCredentialsFromEnv must run after the flags are parsed, so that a value
+// given on the command line wins.
+func fillCredentialsFromEnv() {
+	for _, credential := range credentialFlags {
+		if *credential.value == "" {
+			*credential.value = os.Getenv(credential.env)
+		}
+	}
+}
+
 // requireYesGate returns "" when a delete run may proceed, or the operator-
 // facing refusal message when --mock=false was set without --yes. extracted
 // from main() so it's directly unit-testable without invoking os.Exit.
@@ -79,12 +112,8 @@ func main() {
 	//action
 	flag.StringVar(&flagAction, "action", "", "Action to perform: delete|stop|start")
 	//credentials
-	flag.StringVar(&flagDOPat, "do-pat", os.Getenv("JANITOR_DO_PAT"), "DigitalOcean Personal Access Token")
-	flag.StringVar(&flagAWSAccessKeyID, "aws-access-key-id", os.Getenv("JANITOR_AWS_ACCESS_KEY_ID"), "AWS Access Key ID")
-	flag.StringVar(&flagAWSSecretAccessKey, "aws-secret-access-key", os.Getenv("JANITOR_AWS_SECRET_ACCESS_KEY"), "AWS Secret Access Key")
-	flag.StringVar(&flagVultrPat, "vultr-pat", os.Getenv("JANITOR_VULTR_PAT"), "Vultr Personal Access Token")
-	flag.StringVar(&flagHetznerPat, "hetzner-pat", os.Getenv("JANITOR_HETZNER_PAT"), "Hetzner Personal Access Token")
-	// the key is env-only: --help and any mistyped flag print flag defaults, so a flag would log it
+	registerCredentialFlags(flag.CommandLine)
+	// the key is env-only: a flag value shows up in the process list
 	flag.StringVar(&flagGCPProject, "gcp-project", os.Getenv("JANITOR_GCP_PROJECT"), "Google Cloud project to clean. Must match the project of the service account key in JANITOR_GCP_CREDENTIALS")
 	//config
 	flag.BoolVar(&flagMock, "mock", strings.ToLower(os.Getenv("MOCK")) != "false", "Don't actually delete anything, just show what *would* happen")
@@ -121,6 +150,7 @@ func main() {
 	flag.Float64Var(&flagMaxAgeLong, "max-age-long", maxAgeLong, "Long allowed server age (days). Decimal allowed. Anything older will be deleted!")
 	flag.IntVar(&flagSshKeysKeepCount, "ssh-keys-keep-count", sshKeysKeepCount, "Number of non-user defined SSH keys to keep.")
 	flag.Parse()
+	fillCredentialsFromEnv()
 
 	if flagAction == actionWebServer {
 		http.HandleFunc("/", handler)
