@@ -73,7 +73,7 @@ func (g GoogleCloud) ServerDelete(ctx context.Context, server core.Server) error
 	if err != nil {
 		return err
 	}
-	listed, err := parseGCPID(server.VendorID, gcpKindInstance)
+	listed, err := parseGCPVendorID(server.VendorID, gcpKindInstance)
 	if err != nil {
 		return err
 	}
@@ -148,7 +148,7 @@ func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error
 	if err != nil {
 		return err
 	}
-	listed, err := parseGCPID(volume.VendorID, gcpKindDisk)
+	listed, err := parseGCPVendorID(volume.VendorID, gcpKindDisk)
 	if err != nil {
 		return err
 	}
@@ -176,8 +176,7 @@ func gcpID(scope, kind, name string) string {
 	return scope + "/" + kind + "/" + name
 }
 
-// gcpVendorID appends Google's numeric ID to gcpID: a name can be reused by a new
-// resource, the number cannot.
+// gcpVendorID appends Google's numeric ID to gcpID: a name can be reused by a new resource, the number cannot.
 func gcpVendorID(scope, kind, name string, id uint64) string {
 	return gcpID(scope, kind, name) + "/" + strconv.FormatUint(id, 10)
 }
@@ -190,9 +189,9 @@ type gcpResource struct {
 	id        uint64
 }
 
-// parseGCPID is the strict inverse of gcpVendorID: anything unexpected is an error,
+// parseGCPVendorID is the strict inverse of gcpVendorID: anything unexpected is an error,
 // so a malformed ID can never delete a different resource.
-func parseGCPID(vendorID, kind string) (gcpResource, error) {
+func parseGCPVendorID(vendorID, kind string) (gcpResource, error) {
 	parts := strings.Split(vendorID, "/")
 	if len(parts) != 5 || parts[1] == "" || parts[2] != kind || parts[3] == "" {
 		return gcpResource{}, fmt.Errorf("invalid google cloud id %q: want <scope>/%s/<name>/<number>", vendorID, kind)
@@ -253,7 +252,7 @@ func gcpTags(name string, labels map[string]string) []string {
 		result = append(result, key+"="+value)
 	}
 	// Cloud 66 glues words together (c66<stack><server>-<random>), so main's word matching misses these.
-	// a stack name with a slash even loses the c66 prefix, so scan every name and err towards keeping
+	// it also cuts a stack name up to its last slash, c66 included: scan every name, but "permanent/shop" stays unseen
 	for _, marker := range []string{core.TagPermanent, core.TagLong, core.TagSample} {
 		if strings.Contains(name, marker) {
 			result = append(result, core.TagKeyC66Stack+"="+marker)

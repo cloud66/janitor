@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -106,7 +108,6 @@ func parseCredentials(t *testing.T, args ...string) (string, error) {
 	fs.SetOutput(usage)
 	registerCredentialFlags(fs)
 	err := fs.Parse(args)
-	fillCredentialsFromEnv()
 	return usage.String(), err
 }
 
@@ -117,19 +118,48 @@ func TestCredentialFlags_UsageHidesSecrets(t *testing.T) {
 			if err == nil {
 				t.Fatalf("%s must stop parsing and print the usage text", arg)
 			}
-			for _, tt := range credentialCases {
-				if strings.Contains(usage, "env-"+tt.name) {
-					t.Errorf("usage text prints the value of %s", tt.env)
-				}
-				if !strings.Contains(usage, tt.env) {
-					t.Errorf("usage text must name %s", tt.env)
-				}
-			}
-			if t.Failed() {
-				t.Logf("usage text:\n%s", usage)
-			}
+			checkCredentialUsage(t, usage)
 		})
 	}
+}
+
+// checkCredentialUsage wants every credential flag and its variable named, without the variable's value.
+func checkCredentialUsage(t *testing.T, usage string) {
+	t.Helper()
+	for _, tt := range credentialCases {
+		if strings.Contains(usage, "env-"+tt.name) {
+			t.Errorf("usage text prints the value of %s", tt.env)
+		}
+		if !strings.Contains(usage, "-"+tt.name+" string") || !strings.Contains(usage, tt.env) {
+			t.Errorf("usage text must name --%s and %s", tt.name, tt.env)
+		}
+	}
+	if t.Failed() {
+		t.Logf("usage text:\n%s", usage)
+	}
+}
+
+// the other tests only call registerCredentialFlags, so this one runs main itself, in a child process
+// because it exits. --help stops it before any action.
+func TestCredentialFlags_RegisteredByMain(t *testing.T) {
+	const childMarker = "JANITOR_TEST_RUN_MAIN"
+	if os.Getenv(childMarker) != "" {
+		os.Args = []string{"janitor", "--help"}
+		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+		main()
+		t.Fatal("main must exit on --help")
+	}
+
+	child := exec.Command(os.Args[0], "-test.run=^TestCredentialFlags_RegisteredByMain$")
+	child.Env = append(os.Environ(), childMarker+"=1")
+	for _, tt := range credentialCases {
+		child.Env = append(child.Env, tt.env+"=env-"+tt.name)
+	}
+	usage, err := child.CombinedOutput()
+	if err != nil {
+		t.Errorf("janitor --help: %v", err)
+	}
+	checkCredentialUsage(t, string(usage))
 }
 
 func TestCredentialFlags_FallBackToEnv(t *testing.T) {
@@ -144,21 +174,25 @@ func TestCredentialFlags_FallBackToEnv(t *testing.T) {
 }
 
 func TestCredentialFlags_CommandLineWins(t *testing.T) {
-	for _, given := range credentialCases {
-		t.Run(given.name, func(t *testing.T) {
-			if _, err := parseCredentials(t, "--"+given.name+"=cli-value"); err != nil {
-				t.Fatal(err)
-			}
-			for _, tt := range credentialCases {
-				want := "env-" + tt.name
-				if tt.name == given.name {
-					want = "cli-value"
+	// an empty value counts as given: it must not send a run to the account of the variable
+	for _, value := range []string{"cli-value", ""} {
+		for _, given := range credentialCases {
+			arg := "--" + given.name + "=" + value
+			t.Run(arg, func(t *testing.T) {
+				if _, err := parseCredentials(t, arg); err != nil {
+					t.Fatal(err)
 				}
-				if *tt.value != want {
-					t.Errorf("--%s = %q, want %q", tt.name, *tt.value, want)
+				for _, tt := range credentialCases {
+					want := "env-" + tt.name
+					if tt.name == given.name {
+						want = value
+					}
+					if *tt.value != want {
+						t.Errorf("--%s = %q, want %q", tt.name, *tt.value, want)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 

@@ -124,8 +124,7 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 	if balancer.Age < loadBalancer.Age {
 		return fmt.Errorf("not deleting %s: a part is newer than when it was listed, or has no usable creation time", balancer.Name)
 	}
-	// tags follow the order of the parts, which Google does not promise
-	if !slices.Equal(slices.Sorted(slices.Values(balancer.Tags)), slices.Sorted(slices.Values(loadBalancer.Tags))) {
+	if !slices.Equal(balancer.Tags, loadBalancer.Tags) {
 		return fmt.Errorf("not deleting %s: its tags changed from %v to %v", balancer.Name, loadBalancer.Tags, balancer.Tags)
 	}
 
@@ -206,7 +205,8 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 			for _, urlMap := range page.Items {
 				link := urlMap.DefaultService
 				// Cloud 66 creates none of these, and they can send traffic anywhere
-				if len(urlMap.HostRules) > 0 || len(urlMap.PathMatchers) > 0 || urlMap.DefaultRouteAction != nil || urlMap.DefaultUrlRedirect != nil {
+				if len(urlMap.HostRules) > 0 || len(urlMap.PathMatchers) > 0 || urlMap.DefaultRouteAction != nil ||
+					urlMap.DefaultUrlRedirect != nil || urlMap.DefaultCustomErrorResponsePolicy != nil {
 					link = ""
 				}
 				listing.add(ctx, gcpLBPart{kind: gcpKindURLMap, name: urlMap.Name}, urlMap.CreationTimestamp, nil, link)
@@ -223,8 +223,7 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 					continue
 				}
 				for _, backend := range backendService.Backends {
-					_, path, _ := strings.Cut(backend.Group, "/projects/")
-					balancer.groups[path] = true
+					balancer.groups[gcpPath(backend.Group)] = true
 				}
 			}
 			return nil
@@ -267,8 +266,16 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 
 	for _, balancer := range listing.balancers {
 		balancer.InstanceCount = listing.instanceCount(balancer)
+		// tags follow the order of the parts, which Google does not promise, and a delete compares them
+		slices.Sort(balancer.Tags)
 	}
 	return listing.balancers, nil
+}
+
+// gcpPath cuts a resource URL down to a path that must match the "<project>/<scope>/<kind>/<name>" keys.
+func gcpPath(url string) string {
+	_, path, _ := strings.Cut(url, "/projects/")
+	return path
 }
 
 // add files a part under its load balancer, or returns nil when Cloud 66 did not name it.
@@ -294,8 +301,7 @@ func (l *gcpLBListing) add(ctx context.Context, part gcpLBPart, created string, 
 	balancer.Tags = append(balancer.Tags, gcpTags(part.name, labels)...)
 	balancer.parts = append(balancer.parts, part)
 	for _, link := range links {
-		_, path, _ := strings.Cut(link, "/projects/")
-		balancer.links = append(balancer.links, path)
+		balancer.links = append(balancer.links, gcpPath(link))
 	}
 	return balancer
 }

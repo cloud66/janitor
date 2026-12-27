@@ -430,6 +430,8 @@ func TestGoogleCloud_LoadBalancersGet_UnknownRouting(t *testing.T) {
 		{"route action", urlMap, "defaultRouteAction", map[string]any{
 			"weightedBackendServices": []any{map[string]any{"backendService": foreignService, "weight": 100}}}},
 		{"redirect", urlMap, "defaultUrlRedirect", map[string]any{"hostRedirect": "shop.example.com"}},
+		{"error page from a bucket", urlMap, "defaultCustomErrorResponsePolicy", map[string]any{
+			"errorService": gcpTestURL("global/backendBuckets/shop")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -586,11 +588,16 @@ func TestGoogleCloud_LoadBalancerDelete_RefusesWithoutDeleting(t *testing.T) {
 func TestGoogleCloud_LoadBalancerDelete_SameTagsInAnotherOrder(t *testing.T) {
 	fake, ctx := newFakeGCPNetwork(t)
 	fake.addLoadBalancer("lb1-abc", 0)
-	fake.resources["global/forwardingRules/lb1-abc-httprule"]["labels"] = map[string]any{"b": "2", "c": "3"}
-	fake.resources["global/addresses/lb1-abc-reservedip"]["labels"] = map[string]any{"a": "1"}
+	httpRule := fake.resources["global/forwardingRules/lb1-abc-httprule"]
+	httpsRule := fake.resources["global/forwardingRules/lb1-abc-httpsrule"]
+	httpRule["labels"] = map[string]any{"a": "1"}
+	httpsRule["labels"] = map[string]any{"b": "2"}
+	order := []any{httpRule, httpsRule}
+	fake.editListing("global/forwardingRules", func(page map[string]any) {
+		page["items"] = slices.Clone(order)
+		slices.Reverse(order)
+	})
 	listed := gcpLoadBalancersByName(t, ctx)["lb1-abc"]
-	slices.Reverse(listed.Tags)
-	tagsBefore := slices.Clone(listed.Tags)
 
 	if err := (GoogleCloud{}).LoadBalancerDelete(ctx, listed); err != nil {
 		t.Fatalf("LoadBalancerDelete: %v", err)
@@ -600,9 +607,6 @@ func TestGoogleCloud_LoadBalancerDelete_SameTagsInAnotherOrder(t *testing.T) {
 
 	if len(fake.resources) != 0 {
 		t.Errorf("want every part deleted, got %v left", fake.resources)
-	}
-	if !slices.Equal(listed.Tags, tagsBefore) {
-		t.Errorf("the caller's tags were changed from %v to %v", tagsBefore, listed.Tags)
 	}
 }
 

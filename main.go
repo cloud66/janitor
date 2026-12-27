@@ -49,8 +49,7 @@ var (
 	flagGCPProject         string
 )
 
-// credentialFlags pairs each secret's flag with the environment variable that
-// supplies it when the flag is not given.
+// credentialFlags pairs each secret's flag with the environment variable used when the flag is not given.
 var credentialFlags = []struct {
 	value       *string
 	name        string
@@ -64,21 +63,13 @@ var credentialFlags = []struct {
 	{&flagHetznerPat, "hetzner-pat", "JANITOR_HETZNER_PAT", "Hetzner Personal Access Token"},
 }
 
-// registerCredentialFlags leaves the defaults empty: --help and any mistyped
+// registerCredentialFlags leaves the flags' defaults empty: --help and any mistyped
 // flag print them, which would write the secrets to the job's log.
 func registerCredentialFlags(fs *flag.FlagSet) {
 	for _, credential := range credentialFlags {
 		fs.StringVar(credential.value, credential.name, "", credential.description+" (or set "+credential.env+")")
-	}
-}
-
-// fillCredentialsFromEnv must run after the flags are parsed, so that a value
-// given on the command line wins.
-func fillCredentialsFromEnv() {
-	for _, credential := range credentialFlags {
-		if *credential.value == "" {
-			*credential.value = os.Getenv(credential.env)
-		}
+		// set before parsing, so that a given flag wins, even an empty one
+		*credential.value = os.Getenv(credential.env)
 	}
 }
 
@@ -113,7 +104,7 @@ func main() {
 	flag.StringVar(&flagAction, "action", "", "Action to perform: delete|stop|start")
 	//credentials
 	registerCredentialFlags(flag.CommandLine)
-	// the key is env-only: a flag value shows up in the process list
+	// JANITOR_GCP_CREDENTIALS is env-only: a flag value shows up in the process list
 	flag.StringVar(&flagGCPProject, "gcp-project", os.Getenv("JANITOR_GCP_PROJECT"), "Google Cloud project to clean. Must match the project of the service account key in JANITOR_GCP_CREDENTIALS")
 	//config
 	flag.BoolVar(&flagMock, "mock", strings.ToLower(os.Getenv("MOCK")) != "false", "Don't actually delete anything, just show what *would* happen")
@@ -150,7 +141,6 @@ func main() {
 	flag.Float64Var(&flagMaxAgeLong, "max-age-long", maxAgeLong, "Long allowed server age (days). Decimal allowed. Anything older will be deleted!")
 	flag.IntVar(&flagSshKeysKeepCount, "ssh-keys-keep-count", sshKeysKeepCount, "Number of non-user defined SSH keys to keep.")
 	flag.Parse()
-	fillCredentialsFromEnv()
 
 	if flagAction == actionWebServer {
 		http.HandleFunc("/", handler)

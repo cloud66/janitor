@@ -38,6 +38,9 @@ It counts when it appears anywhere in a server or disk name.
 For `permanent` and `long`, it also counts as the value of any label.
 For `sample`, the only label that counts is `c66-stack`.
 
+Cloud 66 drops everything up to the last slash of a stack name, so janitor cannot see the marker of a stack named `permanent/shop`.
+To keep such a stack, put a label with the value `permanent` on its servers and their disks.
+
 | Marker | Server | Disk | Load balancer |
 |---|---|---|---|
 | `permanent` | kept | kept | kept, by label only (see below) |
