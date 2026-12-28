@@ -424,6 +424,16 @@ func TestHasSampleTag(t *testing.T) {
 			expected: true,
 		},
 		{
+			desc:     "the key Cloud 66 uses today",
+			tags:     []string{"c66-app=shop-sample-prd"},
+			expected: true,
+		},
+		{
+			desc:     "a key that only starts the same",
+			tags:     []string{"c66-app-env=sample"},
+			expected: false,
+		},
+		{
 			desc:     "no match without sample in value",
 			tags:     []string{"C66-STACK=maestro-production-prd"},
 			expected: false,

@@ -27,9 +27,17 @@ When one of the two AWS values is empty, janitor uses whatever AWS login the mac
 
 janitor stops before it touches any cloud when one of these cannot be read, when an age limit is not above 0, or when there are stray words between or after the flags.
 
+## What is kept on DigitalOcean, AWS, Vultr and Hetzner
+
+On these clouds, every server that is old enough and not marked is deleted, whoever made it. The same goes for load balancers without servers and for disks that are not attached, once they are an hour old. janitor leaves disks on AWS alone.
+
+- `permanent` and `long` count as a whole word in the name or in the value of a tag. `my-permanent-app` counts, `mypermanentapp` does not.
+- `sample` counts only in the value of the tag `c66-app` or `C66-STACK`, which hold the stack's name. Cloud 66 sets no such tag on AWS servers, so `sample` protects nothing there.
+- Cloud 66 sets these tags when it creates a server. Renaming a stack later does not change them.
+
 ## Google Cloud
 
-This section is about Google Cloud only. The other clouds have no label rule: there, every server that is old enough and not marked is deleted.
+This section is about Google Cloud only.
 
 ### Setup
 

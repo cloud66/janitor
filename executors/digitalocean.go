@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cloud66/janitor/core"
@@ -64,7 +65,7 @@ func (d DigitalOcean) ServersGet(ctx context.Context, vendorIDs []string, region
 				age = time.Since(createdAtDate).Hours() / 24.0
 			}
 		}
-		result = append(result, core.Server{VendorID: strconv.Itoa(droplet.ID), Name: droplet.Name, Age: age, Region: "Global", State: "RUNNING", Tags: droplet.Tags})
+		result = append(result, core.Server{VendorID: strconv.Itoa(droplet.ID), Name: droplet.Name, Age: age, Region: "Global", State: "RUNNING", Tags: doTags(droplet.Tags)})
 	}
 
 	return result, nil
@@ -146,7 +147,7 @@ func (d DigitalOcean) LoadBalancersGet(ctx context.Context, flagMock bool) ([]co
 			InstanceCount:   instanceCount,
 			Region:          region,
 			Type:            "do-lb",
-			Tags:            lb.Tags,
+			Tags:            doTags(lb.Tags),
 			LoadBalancerArn: lb.ID, // repurpose ARN field for DO LB UUID
 		})
 	}
@@ -245,7 +246,7 @@ func (d DigitalOcean) VolumesGet(ctx context.Context) ([]core.Volume, error) {
 			Age:      age,
 			Region:   region,
 			Attached: len(vol.DropletIDs) > 0,
-			Tags:     vol.Tags,
+			Tags:     doTags(vol.Tags),
 		})
 	}
 
@@ -256,6 +257,15 @@ func (d DigitalOcean) VolumesGet(ctx context.Context) ([]core.Volume, error) {
 func (d DigitalOcean) VolumeDelete(ctx context.Context, volume core.Volume) error {
 	_, err := d.client(ctx).Storage.DeleteVolume(ctx, volume.VendorID)
 	return err
+}
+
+// doTags turns "key:value" into the "key=value" that main reads: DigitalOcean allows no "=" in a tag.
+func doTags(tags []string) []string {
+	result := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		result = append(result, strings.Replace(tag, ":", "=", 1))
+	}
+	return result
 }
 
 // Token retrieves the oauth token

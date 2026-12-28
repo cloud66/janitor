@@ -12,7 +12,7 @@ import (
 // textually-identical behaviour.
 //
 // Intent: for each tag, split on the FIRST "=" into key/value; if the
-// trimmed key equals "C66-STACK" case-insensitively, and the value
+// trimmed key equals "C66-STACK" or "c66-app" case-insensitively, and the value
 // (lowercased) contains "sample", return true.
 func referenceHasSampleTag(tags []string) bool {
 	for _, tag := range tags {
@@ -23,7 +23,8 @@ func referenceHasSampleTag(tags []string) bool {
 			continue
 		}
 		// case-insensitive key compare after trimming whitespace
-		if !strings.EqualFold(strings.TrimSpace(key), "C66-STACK") {
+		key = strings.TrimSpace(key)
+		if !strings.EqualFold(key, "C66-STACK") && !strings.EqualFold(key, "c66-app") {
 			continue
 		}
 		// scan ONLY the value portion, case-insensitively
@@ -83,6 +84,8 @@ func FuzzHasSampleTag(f *testing.F) {
 	seeds := []string{
 		"C66-STACK=maestro-sample-prd",
 		"c66-stack=nope",
+		"c66-app=shop-sample-prd",
+		"c66-app-env=sample",
 		"xc66-stack=sample",
 		"C66-STACK=SAMPLE",
 		"C66-STACK =SAMPLE",

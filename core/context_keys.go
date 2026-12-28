@@ -49,8 +49,11 @@ const (
 // case-insensitively so "C66-STACK" and "c66-stack" both hit.
 const TagKeyC66Stack = "C66-STACK"
 
+// TagKeyC66App is what Cloud 66 calls the same tag on newer servers and load balancers.
+const TagKeyC66App = "C66-APP"
+
 // markers used by the janitor classification logic, compared case-insensitively. main matches permanent and
-// long as whole words in names and tag values, and sample anywhere in the value of TagKeyC66Stack.
+// long as whole words in names and tag values, and sample anywhere in the value of a stack tag.
 const (
 	TagPermanent = "permanent"
 	TagLong      = "long"

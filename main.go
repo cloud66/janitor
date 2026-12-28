@@ -373,19 +373,18 @@ func stripInvisibleAndSpace(s string) string {
 	}, s)
 }
 
-// hasSampleTag checks if any tag has key core.TagKeyC66Stack with a value
-// containing the sample marker. zero-width characters in the key are
+// hasSampleTag checks if any tag has key core.TagKeyC66Stack or core.TagKeyC66App
+// with a value containing the sample marker. zero-width characters in the key are
 // stripped before comparison so they cannot be used to evade the
 // sample-skip safety net.
 func hasSampleTag(tags []string) bool {
-	wantKey := strings.ToLower(core.TagKeyC66Stack)
 	for _, tag := range tags {
 		i := strings.IndexByte(tag, '=')
 		if i < 0 {
 			continue
 		}
-		key := strings.ToLower(stripInvisibleAndSpace(tag[:i]))
-		if key != wantKey {
+		key := stripInvisibleAndSpace(tag[:i])
+		if !strings.EqualFold(key, core.TagKeyC66Stack) && !strings.EqualFold(key, core.TagKeyC66App) {
 			continue
 		}
 		val := strings.ToLower(tag[i+1:])
@@ -403,7 +402,7 @@ func deleteServers(ctx context.Context, cloud string, servers []core.Server) {
 			printServer(server, "KEEP")
 			_, _ = fmt.Fprintf(out, "skipped (%s)\n", server.KeepReason)
 		} else if hasSampleTag(server.Tags) {
-			// skip any server with a C66-STACK tag containing "sample" —
+			// skip any server with a stack tag containing "sample" —
 			// previously only checked for vultr, leaving AWS/DO/Hetzner sample
 			// stacks vulnerable to deletion.
 			printServer(server, "SMPL")
