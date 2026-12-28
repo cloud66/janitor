@@ -38,7 +38,7 @@ On these clouds, every server that is old enough and not marked is deleted, whoe
 - `sample` counts only in the value of the tag `c66-app` or `C66-STACK`, which hold the stack's name. On AWS, Cloud 66 sets that tag on load balancers but not on servers, so there `sample` protects load balancers only.
 - Cloud 66 sets these tags when it creates a server. Renaming a stack later does not change them.
 - A slash hides a marker: a stack named `permanent/shop` is not protected. Cloud 66 leaves out everything up to the last slash in names and tags. AWS servers keep the full name, but there a slash does not separate words.
-- On DigitalOcean, the load balancers that Cloud 66 makes for a stack have a random name and no tags. An empty one is deleted, whatever its stack is called.
+- On DigitalOcean, and for clusters on Vultr and Hetzner, the load balancers that Cloud 66 makes do not show the name of their stack. An empty one is deleted, whatever its stack is called.
 
 ## Google Cloud
 
@@ -59,7 +59,7 @@ The service account needs these permissions:
 
 janitor deletes a server, a disk or a load balancer only when it has the label `c66-stack`, with the name of its stack as the value.
 Everything else is kept and shown as `skipped (no c66-stack label)`: VMs made by hand, VMs registered with Cloud 66, extra data disks, everything from before Cloud 66 set this label, and anything that Cloud 66 made but could not label.
-janitor never cleans up that last group, and shows it with the same reason as a VM made by hand.
+janitor never cleans up that last group.
 A VM made from a machine image of a Cloud 66 VM is not kept: Google copies the labels too, unless others are given when it is made, so janitor deletes it like the original.
 **Until Cloud 66 sets the label, janitor deletes nothing on Google Cloud.**
 

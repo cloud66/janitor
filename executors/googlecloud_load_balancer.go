@@ -120,7 +120,7 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 			return fmt.Errorf("not finished: parts of the load balancer are already deleted, so it no longer works: %w", err)
 		}
 		if err != nil {
-			return fmt.Errorf("not finished: %w", err)
+			return fmt.Errorf("not finished: parts of the load balancer may already be deleted, so it may no longer work: %w", err)
 		}
 	}
 	return nil

@@ -730,8 +730,8 @@ func TestGoogleCloud_LoadBalancerDelete_NextRunFinishesAfterAFailure(t *testing.
 			if err == nil || !strings.Contains(err.Error(), "certificate is stuck") || !strings.Contains(err.Error(), "lb1-abc-ssl-qwert") {
 				t.Errorf("want an error naming the certificate, got %v", err)
 			}
-			if err != nil && strings.Contains(err.Error(), "no longer works") {
-				t.Errorf("the first stage may have deleted nothing yet, got %v", err)
+			if err != nil && !strings.Contains(err.Error(), "may no longer work") {
+				t.Errorf("want an error saying that the load balancer may no longer work, got %v", err)
 			}
 			if len(fake.resources) != 3 || fake.resources[certificate] == nil || fake.resources["global/addresses/lb1-abc-reservedip"] == nil {
 				t.Errorf("want the certificate, the instance group and the reserved IP left, got %v", fake.resources)

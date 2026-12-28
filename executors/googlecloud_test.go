@@ -223,25 +223,27 @@ func TestGoogleCloud_Listings_CarryMarkers(t *testing.T) {
 	}
 }
 
+// gcpTestAgo is a timestamp of that long ago, as Google Cloud writes it.
+func gcpTestAgo(age time.Duration) string { return time.Now().Add(-age).Format(time.RFC3339) }
+
 // a disk that was detached a moment ago can be on its way to another server.
 func TestGoogleCloud_VolumesGet_AgeCountsFromTheLastDetach(t *testing.T) {
-	ago := func(age time.Duration) string { return time.Now().Add(-age).Format(time.RFC3339) }
 	const day = 24 * time.Hour
 	cases := []struct {
 		name, detached string
 		want           float64 // days
 	}{
 		{"never attached", "", 10},
-		{"detached later", ago(2 * day), 2},
-		{"detached just now", ago(0), 0},
+		{"detached later", gcpTestAgo(2 * day), 2},
+		{"detached just now", gcpTestAgo(0), 0},
 		// a disk keeps no detach time from before it existed, so the creation time still caps the age
-		{"detach time before the creation", ago(20 * day), 10},
+		{"detach time before the creation", gcpTestAgo(20 * day), 10},
 		{"unreadable detach time", "yesterday", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ts, _ := newGCPDeleteServer(t, gcpReply{200, `{"items":{"` + testGCPZone + `":{"disks":[{"id":"1","name":"data",
-				"creationTimestamp":"` + ago(10*day) + `","lastDetachTimestamp":"` + tc.detached + `"}]}}}`}, gcpReply{})
+				"creationTimestamp":"` + gcpTestAgo(10*day) + `","lastDetachTimestamp":"` + tc.detached + `"}]}}}`}, gcpReply{})
 			volumes, err := GoogleCloud{}.VolumesGet(newGCPCtx(ts))
 			if err != nil || len(volumes) != 1 {
 				t.Fatalf("want 1 disk, got %+v, %v", volumes, err)
@@ -266,18 +268,18 @@ func TestGoogleCloud_VolumeDelete_AttachedAgain(t *testing.T) {
 
 // an attach and detach since the listing starts the wait anew, which main cannot see.
 func TestGoogleCloud_VolumeDelete_DetachedSinceTheListing(t *testing.T) {
-	ago := func(days int) string { return time.Now().AddDate(0, 0, -days).Format(time.RFC3339) }
+	const day = 24 * time.Hour
 	cases := []struct {
 		name, detached string
 		wantDelete     bool
 	}{
-		{"timestamps did not change", ago(5), true},
-		{"detached just now", ago(0), false},
+		{"timestamps did not change", gcpTestAgo(5 * day), true},
+		{"detached just now", gcpTestAgo(0), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ts, calls := newGCPDeleteServer(t, gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop"},
-				"creationTimestamp":"` + ago(10) + `","lastDetachTimestamp":"` + tc.detached + `"}`}, gcpReply{200, `{}`})
+				"creationTimestamp":"` + gcpTestAgo(10*day) + `","lastDetachTimestamp":"` + tc.detached + `"}`}, gcpReply{200, `{}`})
 			volume := core.Volume{VendorID: testGCPZone + "/disks/disk-a/1001", Age: 4.9, Tags: []string{"c66-stack=shop"}}
 
 			err := GoogleCloud{}.VolumeDelete(newGCPCtx(ts), volume)
