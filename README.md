@@ -58,11 +58,13 @@ Everything else is kept and shown as `skipped (no c66-stack label)`: VMs made by
 
 What the label has to look like:
 
-- It holds the stack's **current** name, so it changes when the stack is renamed.
+- It holds the name that the stack had when the resource was made. Cloud 66 sets it once, as on the other clouds.
 - A character that Google does not allow in a label becomes a dash. No part of the name is left out: `permanent/shop` becomes `permanent-shop`.
 - A value of 63 characters, Google's limit, counts as cut off. janitor keeps the resource, because the missing part could have said `permanent`.
 - A load balancer carries it on its reserved IP. A label on a forwarding rule is not enough, because Cloud 66 replaces that rule when SSL changes.
-- A server names the stack that owns it. For an application on a cluster that is the cluster, so a permanent application needs a marker of its own on those servers, for example a label `c66-keep=permanent`.
+
+**Renaming a stack to `permanent` later does not protect what it already has.** Neither does putting a permanent application on a cluster that has another name.
+In both cases, add the label `permanent=true` by hand to the servers, their disks and the reserved IPs of the load balancers.
 
 ### What is kept in spite of the label
 
@@ -96,6 +98,6 @@ For a load balancer, only the labels of its reserved IP and forwarding rules cou
 
 Do these steps in this order before Google Cloud joins a scheduled job, because a job that already runs with `--yes` is live from its first run:
 
-1. Cloud 66 sets the label on everything it creates, and changes it when a stack is renamed.
-2. Check in the project that servers, disks and reserved IPs of permanent stacks have a label with `permanent` in it.
+1. Cloud 66 sets the label on everything it creates.
+2. Check in the project that servers, disks and reserved IPs of permanent stacks have a label with `permanent` in it. Add `permanent=true` where a stack was renamed after they were made.
 3. Make a mock run and read it.
