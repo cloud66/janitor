@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -70,7 +71,7 @@ func (f *fakeGCPNetwork) addLoadBalancer(name string, instances int) {
 	f.add(global("urlMaps", "urlmap"),
 		map[string]any{"defaultService": gcpTestURL(global("backendServices", "service"))},
 		global("backendServices", "service"))
-	f.add(global("addresses", "reservedip"), nil)
+	f.add(global("addresses", "reservedip"), gcpTestLabels())
 	f.add(global("sslCertificates", "ssl-qwert"), nil)
 	f.add(global("targetHttpProxies", "httpproxy"),
 		map[string]any{"urlMap": gcpTestURL(global("urlMaps", "urlmap"))},
@@ -84,6 +85,20 @@ func (f *fakeGCPNetwork) addLoadBalancer(name string, instances int) {
 	f.add(global("forwardingRules", "httpsrule"),
 		map[string]any{"target": gcpTestURL(global("targetHttpsProxies", "httpsproxy"))},
 		global("targetHttpsProxies", "httpsproxy"), global("addresses", "reservedip"))
+}
+
+// gcpTestLabels are the fields of a reserved IP that Cloud 66 labelled, plus any extra "key", "value" pairs.
+func gcpTestLabels(extra ...string) map[string]any {
+	labels := map[string]any{"c66-stack": "shop"}
+	for i := 0; i+1 < len(extra); i += 2 {
+		labels[extra[i]] = extra[i+1]
+	}
+	return map[string]any{"labels": labels}
+}
+
+// testGCPLoadBalancer is what main hands back for a load balancer made by addLoadBalancer.
+func testGCPLoadBalancer(name string) core.LoadBalancer {
+	return core.LoadBalancer{Name: name, Tags: []string{"c66-stack=shop"}}
 }
 
 func gcpTestURL(path string) string {
@@ -239,7 +254,7 @@ func TestGoogleCloud_LoadBalancersGet_GroupsParts(t *testing.T) {
 	fake.addLoadBalancer("lb1-abc", 0)
 	fake.addLoadBalancer("lb2-xyz", 2)
 	// a half-finished delete can leave a single part behind, and a reserved IP is billed
-	fake.add("global/addresses/lb3-old-reservedip", nil)
+	fake.add("global/addresses/lb3-old-reservedip", gcpTestLabels())
 	for _, foreign := range []string{
 		"global/forwardingRules/my-rule", "global/addresses/office-reservedip", "global/urlMaps/lb-abc-urlmap",
 		"global/backendServices/lb4-abcd-service", "global/backendServices/lb4-abc-service-v2", "global/urlMaps/mylb4-abc-urlmap",
@@ -260,6 +275,9 @@ func TestGoogleCloud_LoadBalancersGet_GroupsParts(t *testing.T) {
 		if got.Age < 1 || got.Region != "global" || got.Type != "googlecloud" {
 			t.Errorf("%s: unexpected age/region/type: %+v", name, got)
 		}
+		if got.KeepReason != "" {
+			t.Errorf("%s: want nothing against a delete, got %q", name, got.KeepReason)
+		}
 	}
 }
 
@@ -272,13 +290,15 @@ func TestGoogleCloud_LoadBalancersGet_CountsEveryBackend(t *testing.T) {
 		map[string]any{"group": gcpTestURL(testGCPZone + "/instanceGroups/lb1-abc-instancegroup")},
 		map[string]any{"group": gcpTestURL(extra)},
 	}
+	// both groups hold servers, so a count that overwrites instead of adding is always wrong
+	fake.resources[testGCPZone+"/instanceGroups/lb1-abc-instancegroup"]["size"] = 2
 	// no backend service left, but the group still holds a server
 	fake.add(testGCPZone+"/instanceGroups/lb2-xyz-instancegroup", map[string]any{"size": 1})
 
 	byName := gcpLoadBalancersByName(t, ctx)
 
-	if got := byName["lb1-abc"].InstanceCount; got != 3 {
-		t.Errorf("want the 3 instances of the extra backend counted, got %d", got)
+	if got := byName["lb1-abc"].InstanceCount; got != 5 {
+		t.Errorf("want 2 instances of its own group and 3 of the extra one, got %d", got)
 	}
 	if got := byName["lb2-xyz"].InstanceCount; got != 1 {
 		t.Errorf("want the leftover group's instance counted once, got %d", got)
@@ -329,7 +349,7 @@ func TestGoogleCloud_LoadBalancersGet_IncompleteListing(t *testing.T) {
 			})
 		}},
 	}
-	for _, kind := range gcpLBDeleteOrder {
+	for _, kind := range slices.Concat(gcpLBDeleteStages...) {
 		cases = append(cases, testCase{kind, kind, func(fake *fakeGCPNetwork) {
 			fake.editListing(gcpTestListing(kind), func(page map[string]any) {
 				page["warning"] = map[string]any{"code": "UNREACHABLE", "message": "try again later"}
@@ -350,6 +370,53 @@ func TestGoogleCloud_LoadBalancersGet_IncompleteListing(t *testing.T) {
 			}
 			if !strings.Contains(warnBuf.String(), "incomplete for "+tc.warning) {
 				t.Errorf("want a warning naming %s, got %q", tc.warning, warnBuf.String())
+			}
+		})
+	}
+}
+
+// a listing that fails without an error would hide a label or a server.
+func TestGoogleCloud_LoadBalancersGet_AnyFailedListingIsAnError(t *testing.T) {
+	for _, kind := range slices.Concat(gcpLBDeleteStages...) {
+		t.Run(kind, func(t *testing.T) {
+			fake, ctx := newFakeGCPNetwork(t)
+			fake.addLoadBalancer("lb1-abc", 0)
+			fake.intercept = func(call string) (int, map[string]any) {
+				if call == "GET "+gcpTestListing(kind) {
+					return http.StatusForbidden, map[string]any{"error": map[string]any{"code": 403, "message": "no access to " + kind}}
+				}
+				return 0, nil
+			}
+			loadBalancers, err := GoogleCloud{}.LoadBalancersGet(ctx, false)
+			if err == nil || !strings.Contains(err.Error(), "no access to "+kind) || len(loadBalancers) != 0 {
+				t.Errorf("want only Google's error, got %+v, %v", loadBalancers, err)
+			}
+		})
+	}
+}
+
+// only the reserved IP decides: Cloud 66 replaces forwarding rules when SSL changes, and no other part has labels.
+func TestGoogleCloud_LoadBalancersGet_KeepReason(t *testing.T) {
+	const address = "global/addresses/lb1-abc-reservedip"
+	cases := []struct {
+		name, want string
+		change     func(fake *fakeGCPNetwork)
+	}{
+		{"labelled", "", func(*fakeGCPNetwork) {}},
+		{"no label", "no c66-stack label", func(fake *fakeGCPNetwork) { delete(fake.resources[address], "labels") }},
+		{"label on a forwarding rule only", "no c66-stack label", func(fake *fakeGCPNetwork) {
+			delete(fake.resources[address], "labels")
+			fake.resources["global/forwardingRules/lb1-abc-httprule"]["labels"] = gcpTestLabels()["labels"]
+		}},
+		{"no reserved IP", "no c66-stack label", func(fake *fakeGCPNetwork) { delete(fake.resources, address) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, ctx := newFakeGCPNetwork(t)
+			fake.addLoadBalancer("lb1-abc", 0)
+			tc.change(fake)
+			if got := gcpLoadBalancersByName(t, ctx)["lb1-abc"].KeepReason; got != tc.want {
+				t.Errorf("want %q, got %q", tc.want, got)
 			}
 		})
 	}
@@ -407,6 +474,7 @@ func TestGoogleCloud_LoadBalancersGet_UnknownRouting(t *testing.T) {
 		httpProxy  = "global/targetHttpProxies/lb1-abc-httpproxy"
 		httpsProxy = "global/targetHttpsProxies/lb1-abc-httpsproxy"
 		urlMap     = "global/urlMaps/lb1-abc-urlmap"
+		service    = "global/backendServices/lb1-abc-service"
 	)
 	foreignService := gcpTestURL("global/backendServices/shop")
 	cases := []struct {
@@ -432,6 +500,11 @@ func TestGoogleCloud_LoadBalancersGet_UnknownRouting(t *testing.T) {
 		{"redirect", urlMap, "defaultUrlRedirect", map[string]any{"hostRedirect": "shop.example.com"}},
 		{"error page from a bucket", urlMap, "defaultCustomErrorResponsePolicy", map[string]any{
 			"errorService": gcpTestURL("global/backendBuckets/shop")}},
+		// these can answer visitors although no server is left
+		{"cached pages", service, "enableCDN", true},
+		{"security policy", service, "securityPolicy", gcpTestURL("global/securityPolicies/shop")},
+		{"edge security policy", service, "edgeSecurityPolicy", gcpTestURL("global/securityPolicies/shop")},
+		{"dynamic forwarding", service, "dynamicForwarding", map[string]any{"ipPortSelection": map[string]any{"enabled": true}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -456,7 +529,8 @@ func TestGoogleCloud_LoadBalancersGet_UnknownRouting(t *testing.T) {
 func TestGoogleCloud_LoadBalancersGet_HalfDeleted(t *testing.T) {
 	fake, ctx := newFakeGCPNetwork(t)
 	fake.addLoadBalancer("lb1-abc", 0)
-	for _, kind := range gcpLBDeleteOrder[:len(gcpLBDeleteOrder)-1] {
+	kinds := slices.Concat(gcpLBDeleteStages...)
+	for _, kind := range kinds[:len(kinds)-1] {
 		fake.mu.Lock()
 		for path := range fake.resources {
 			if strings.Contains(path, "/"+kind+"/") {
@@ -466,8 +540,8 @@ func TestGoogleCloud_LoadBalancersGet_HalfDeleted(t *testing.T) {
 		fake.mu.Unlock()
 
 		loadBalancer, ok := gcpLoadBalancersByName(t, ctx)["lb1-abc"]
-		if !ok || loadBalancer.InstanceCount != 0 {
-			t.Errorf("without %s and everything before it: want 0 instances, got %+v", kind, loadBalancer)
+		if !ok || loadBalancer.InstanceCount != 0 || loadBalancer.KeepReason != "" {
+			t.Errorf("without %s and everything before it: want it empty and free to go, got %+v", kind, loadBalancer)
 		}
 	}
 }
@@ -475,7 +549,7 @@ func TestGoogleCloud_LoadBalancersGet_HalfDeleted(t *testing.T) {
 func TestGoogleCloud_LoadBalancersGet_AgeAndTags(t *testing.T) {
 	fake, ctx := newFakeGCPNetwork(t)
 	fake.addLoadBalancer("lb1-abc", 0)
-	fake.resources["global/addresses/lb1-abc-reservedip"]["labels"] = map[string]any{"keep": "permanent"}
+	fake.resources["global/addresses/lb1-abc-reservedip"]["labels"] = gcpTestLabels("keep", "permanent")["labels"]
 	fake.addLoadBalancer("lb2-xyz", 0)
 	fake.resources["global/targetHttpsProxies/lb2-xyz-httpsproxy"]["creationTimestamp"] = "2025-01-01T00:00:00.000-08:00"
 	fake.resources["global/forwardingRules/lb2-xyz-httprule"]["labels"] = map[string]any{"keep": "permanent"}
@@ -485,7 +559,7 @@ func TestGoogleCloud_LoadBalancersGet_AgeAndTags(t *testing.T) {
 	byName := gcpLoadBalancersByName(t, ctx)
 
 	for name, part := range map[string]string{"lb1-abc": "reserved IP", "lb2-xyz": "forwarding rule"} {
-		if want := []string{"keep=permanent"}; !reflect.DeepEqual(byName[name].Tags, want) {
+		if want := []string{"C66-STACK=permanent", "c66-stack=shop", "keep=permanent"}; !reflect.DeepEqual(byName[name].Tags, want) {
 			t.Errorf("want the labels of the %s as tags %v, got %v", part, want, byName[name].Tags)
 		}
 	}
@@ -511,7 +585,7 @@ func TestGoogleCloud_LoadBalancerDelete_RemovesEveryPart(t *testing.T) {
 		return http.StatusOK, map[string]any{"status": "RUNNING"}
 	}
 
-	if err := (GoogleCloud{}).LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}); err != nil {
+	if err := (GoogleCloud{}).LoadBalancerDelete(ctx, testGCPLoadBalancer("lb1-abc")); err != nil {
 		t.Fatalf("LoadBalancerDelete: %v", err)
 	}
 	fake.mu.Lock()
@@ -545,7 +619,13 @@ func TestGoogleCloud_LoadBalancerDelete_RefusesWithoutDeleting(t *testing.T) {
 			fake.resources["global/urlMaps/lb1-abc-urlmap"]["defaultService"] = gcpTestURL("global/backendServices/shop")
 		}},
 		{"it was labelled permanent", "lb1-abc", "tags changed", func(fake *fakeGCPNetwork) {
-			fake.resources["global/addresses/lb1-abc-reservedip"]["labels"] = map[string]any{"keep": "permanent"}
+			fake.resources["global/addresses/lb1-abc-reservedip"]["labels"] = gcpTestLabels("keep", "permanent")["labels"]
+		}},
+		{"its stack was renamed", "lb1-abc", "tags changed", func(fake *fakeGCPNetwork) {
+			fake.resources["global/addresses/lb1-abc-reservedip"]["labels"] = gcpTestLabels("c66-stack", "permanent-shop")["labels"]
+		}},
+		{"its stack label was removed", "lb1-abc", "no c66-stack label", func(fake *fakeGCPNetwork) {
+			delete(fake.resources["global/addresses/lb1-abc-reservedip"], "labels")
 		}},
 		{"a part was added", "lb1-abc", "newer", func(fake *fakeGCPNetwork) {
 			created := map[string]any{"creationTimestamp": time.Now().Format(time.RFC3339)}
@@ -594,8 +674,11 @@ func TestGoogleCloud_LoadBalancerDelete_SameTagsInAnotherOrder(t *testing.T) {
 	httpsRule["labels"] = map[string]any{"b": "2"}
 	order := []any{httpRule, httpsRule}
 	fake.editListing("global/forwardingRules", func(page map[string]any) {
-		page["items"] = slices.Clone(order)
-		slices.Reverse(order)
+		// once they are deleted there is nothing left to reorder
+		if len(page["items"].([]any)) == len(order) {
+			page["items"] = slices.Clone(order)
+			slices.Reverse(order)
+		}
 	})
 	listed := gcpLoadBalancersByName(t, ctx)["lb1-abc"]
 
@@ -610,8 +693,8 @@ func TestGoogleCloud_LoadBalancerDelete_SameTagsInAnotherOrder(t *testing.T) {
 	}
 }
 
-// a part that cannot be deleted must not leave the billed reserved IP behind.
-func TestGoogleCloud_LoadBalancerDelete_ContinuesPastAFailure(t *testing.T) {
+// the reserved IP carries the label, so it must outlive any part that could not be deleted: the next run then finishes.
+func TestGoogleCloud_LoadBalancerDelete_NextRunFinishesAfterAFailure(t *testing.T) {
 	const (
 		certificate = "global/sslCertificates/lb1-abc-ssl-qwert"
 		wait        = "POST global/operations/global.sslCertificates.lb1-abc-ssl-qwert/wait"
@@ -640,15 +723,69 @@ func TestGoogleCloud_LoadBalancerDelete_ContinuesPastAFailure(t *testing.T) {
 				return 0, nil
 			}
 
-			err := GoogleCloud{}.LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"})
+			err := GoogleCloud{}.LoadBalancerDelete(ctx, testGCPLoadBalancer("lb1-abc"))
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 
 			if err == nil || !strings.Contains(err.Error(), "certificate is stuck") || !strings.Contains(err.Error(), "lb1-abc-ssl-qwert") {
 				t.Errorf("want an error naming the certificate, got %v", err)
 			}
-			if len(fake.resources) != 1 || fake.resources[certificate] == nil {
-				t.Errorf("want only the certificate left, got %v", fake.resources)
+			if len(fake.resources) != 3 || fake.resources[certificate] == nil || fake.resources["global/addresses/lb1-abc-reservedip"] == nil {
+				t.Errorf("want the certificate, the instance group and the reserved IP left, got %v", fake.resources)
+			}
+
+			fake.intercept = nil
+			fake.mu.Unlock()
+			listed := gcpLoadBalancersByName(t, ctx)["lb1-abc"]
+			err = GoogleCloud{}.LoadBalancerDelete(ctx, listed)
+			fake.mu.Lock()
+			if err != nil || listed.KeepReason != "" || len(fake.resources) != 0 {
+				t.Errorf("want the next run to finish, got KeepReason %q, %v and %v left", listed.KeepReason, err, fake.resources)
+			}
+		})
+	}
+}
+
+// a teardown takes minutes, and a released IP cannot be taken back, so what changes meanwhile must still save it.
+func TestGoogleCloud_LoadBalancerDelete_ChecksAgainBeforeTheIPGoes(t *testing.T) {
+	const (
+		address     = "global/addresses/lb1-abc-reservedip"
+		group       = testGCPZone + "/instanceGroups/lb1-abc-instancegroup"
+		healthCheck = "POST global/operations/global.httpHealthChecks.lb1-abc-healthcheck/wait"
+		groupDelete = "POST " + testGCPZone + "/operations/zones.us-central1-a.instanceGroups.lb1-abc-instancegroup/wait"
+	)
+	relabel := func(fake *fakeGCPNetwork) {
+		fake.resources[address]["labels"] = gcpTestLabels("c66-stack", "permanent-shop")["labels"]
+	}
+	cases := []struct {
+		name, during, want string
+		change             func(fake *fakeGCPNetwork)
+		left               []string
+	}{
+		{"a server joins", healthCheck, "1 instances", func(fake *fakeGCPNetwork) { fake.resources[group]["size"] = 1 }, []string{address, group}},
+		{"the stack becomes permanent", healthCheck, "tags changed", relabel, []string{address, group}},
+		{"the stack becomes permanent at the last moment", groupDelete, "tags changed", relabel, []string{address}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, ctx := newFakeGCPNetwork(t)
+			fake.addLoadBalancer("lb1-abc", 0)
+			fake.intercept = func(call string) (int, map[string]any) {
+				if call == tc.during {
+					tc.change(fake)
+				}
+				return 0, nil
+			}
+
+			err := GoogleCloud{}.LoadBalancerDelete(ctx, testGCPLoadBalancer("lb1-abc"))
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "not finished") {
+				t.Errorf("want an unfinished delete because of %q, got %v", tc.want, err)
+			}
+			if left := slices.Sorted(maps.Keys(fake.resources)); !reflect.DeepEqual(left, tc.left) {
+				t.Errorf("want %v left, got %v", tc.left, left)
 			}
 		})
 	}
@@ -658,7 +795,7 @@ func TestGoogleCloud_LoadBalancerDelete_ContinuesPastAFailure(t *testing.T) {
 func TestGoogleCloud_LoadBalancerDelete_MissingPartIsFine(t *testing.T) {
 	fake, ctx := newFakeGCPNetwork(t)
 	address := "global/addresses/lb1-abc-reservedip"
-	fake.add(address, nil)
+	fake.add(address, gcpTestLabels())
 	fake.add("global/httpHealthChecks/lb1-abc-healthcheck", nil)
 	fake.intercept = func(call string) (int, map[string]any) {
 		if call == "DELETE "+address {
@@ -667,7 +804,7 @@ func TestGoogleCloud_LoadBalancerDelete_MissingPartIsFine(t *testing.T) {
 		return 0, nil
 	}
 
-	if err := (GoogleCloud{}).LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"}); err != nil {
+	if err := (GoogleCloud{}).LoadBalancerDelete(ctx, testGCPLoadBalancer("lb1-abc")); err != nil {
 		t.Errorf("want no error, got %v", err)
 	}
 	fake.mu.Lock()
@@ -690,7 +827,7 @@ func TestGoogleCloud_LoadBalancerDelete_StopsWhenCancelled(t *testing.T) {
 		return http.StatusOK, map[string]any{"status": "RUNNING"}
 	}
 
-	err := GoogleCloud{}.LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"})
+	err := GoogleCloud{}.LoadBalancerDelete(ctx, testGCPLoadBalancer("lb1-abc"))
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 
@@ -726,7 +863,7 @@ func TestGoogleCloud_LoadBalancerDelete_CancelledBetweenParts(t *testing.T) {
 				}
 			}})
 
-			err := GoogleCloud{}.LoadBalancerDelete(ctx, core.LoadBalancer{Name: "lb1-abc"})
+			err := GoogleCloud{}.LoadBalancerDelete(ctx, testGCPLoadBalancer("lb1-abc"))
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 

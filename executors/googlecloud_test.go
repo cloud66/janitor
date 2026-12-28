@@ -15,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cloud66/janitor/core"
 )
@@ -117,8 +119,14 @@ func TestGoogleCloud_ServersGet(t *testing.T) {
 	if running.Region != "us-central1-a" || running.State != "RUNNING" || running.Age <= 0 {
 		t.Errorf("unexpected region/state/age: %+v", running)
 	}
-	if want := []string{"env=test", "team=core"}; !reflect.DeepEqual(running.Tags, want) {
+	if want := []string{"c66-stack=shop", "env=test", "team=core"}; !reflect.DeepEqual(running.Tags, want) {
 		t.Errorf("want sorted tags %v, got %v", want, running.Tags)
+	}
+
+	for name, want := range map[string]string{"c66shopweb-abc": "", "stopped-vm": "no c66-stack label", "vm-bad-created": "no c66-stack label"} {
+		if got := byName[name].KeepReason; got != want {
+			t.Errorf("%s: want KeepReason %q, got %q", name, want, got)
+		}
 	}
 
 	// GCE says TERMINATED for a stopped VM that still exists; janitor uses it for one that is gone
@@ -133,8 +141,10 @@ func TestGoogleCloud_ServersGet(t *testing.T) {
 	if !strings.Contains(warnings, "vm-bad-created") {
 		t.Errorf("want a warning naming the VM with a bad timestamp, got %q", warnings)
 	}
-	if !strings.Contains(warnings, "zones/europe-west2-c") {
-		t.Errorf("want a warning for the unreachable zone, got %q", warnings)
+	for _, scope := range []string{"zones/europe-west2-c", "zones/asia-east1-a", "instances: UNREACHABLE"} {
+		if !strings.Contains(warnings, scope) {
+			t.Errorf("want a warning for %s, got %q", scope, warnings)
+		}
 	}
 	if strings.Contains(warnings, "zones/us-central1-b") {
 		t.Errorf("an empty zone is normal and must not warn, got %q", warnings)
@@ -176,8 +186,103 @@ func TestGoogleCloud_VolumesGet(t *testing.T) {
 	if got := byName["disk-no-created"].Age; got != 0 {
 		t.Errorf("want Age=0 for a missing timestamp, got %v", got)
 	}
-	if !strings.Contains(warnBuf.String(), "disk-no-created") {
-		t.Errorf("want a warning naming the disk, got %q", warnBuf.String())
+	for name, want := range map[string]string{"orphan-disk": "", "regional-disk": "no c66-stack label"} {
+		if got := byName[name].KeepReason; got != want {
+			t.Errorf("%s: want KeepReason %q, got %q", name, want, got)
+		}
+	}
+	for _, want := range []string{"disk-no-created", "zones/asia-east1-a", "disks: UNREACHABLE"} {
+		if !strings.Contains(warnBuf.String(), want) {
+			t.Errorf("want a warning about %s, got %q", want, warnBuf.String())
+		}
+	}
+}
+
+// the listing must hand main both the marker in a name and the one in a label.
+func TestGoogleCloud_Listings_CarryMarkers(t *testing.T) {
+	ts, _ := newGCPDeleteServer(t, gcpReply{200, `{"items":{"` + testGCPZone + `":{
+		"instances":[{"id":"1","name":"c66my-permanentweb-abc"},{"id":"2","name":"web","labels":{"c66-stack":"permanent-shop"}}],
+		"disks":[{"id":"3","name":"c66my-permanentweb-abc-disk1"},{"id":"4","name":"web","labels":{"c66-stack":"permanent-shop"}}]}}}`}, gcpReply{})
+	servers, err := GoogleCloud{}.ServersGet(newGCPCtx(ts), nil, nil)
+	if err != nil || len(servers) != 2 {
+		t.Fatalf("want 2 servers, got %+v, %v", servers, err)
+	}
+	volumes, err := GoogleCloud{}.VolumesGet(newGCPCtx(ts))
+	if err != nil || len(volumes) != 2 {
+		t.Fatalf("want 2 disks, got %+v, %v", volumes, err)
+	}
+	for _, server := range servers {
+		if !slices.Contains(server.Tags, "C66-STACK=permanent") {
+			t.Errorf("server %s: want the marker as a tag, got %v", server.Name, server.Tags)
+		}
+	}
+	for _, volume := range volumes {
+		if !slices.Contains(volume.Tags, "C66-STACK=permanent") {
+			t.Errorf("disk %s: want the marker as a tag, got %v", volume.Name, volume.Tags)
+		}
+	}
+}
+
+// a disk that was detached a moment ago can be on its way to another server.
+func TestGoogleCloud_VolumesGet_AgeCountsFromTheLastDetach(t *testing.T) {
+	ago := func(age time.Duration) string { return time.Now().Add(-age).Format(time.RFC3339) }
+	const day = 24 * time.Hour
+	cases := []struct {
+		name, detached string
+		want           float64 // days
+	}{
+		{"never attached", "", 10},
+		{"detached later", ago(2 * day), 2},
+		{"detached just now", ago(0), 0},
+		// a disk keeps no detach time from before it existed, so the creation time still caps the age
+		{"detach time before the creation", ago(20 * day), 10},
+		{"unreadable detach time", "yesterday", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, _ := newGCPDeleteServer(t, gcpReply{200, `{"items":{"` + testGCPZone + `":{"disks":[{"id":"1","name":"data",
+				"creationTimestamp":"` + ago(10*day) + `","lastDetachTimestamp":"` + tc.detached + `"}]}}}`}, gcpReply{})
+			volumes, err := GoogleCloud{}.VolumesGet(newGCPCtx(ts))
+			if err != nil || len(volumes) != 1 {
+				t.Fatalf("want 1 disk, got %+v, %v", volumes, err)
+			}
+			if diff := volumes[0].Age - tc.want; diff < -0.01 || diff > 0.01 {
+				t.Errorf("want an age of %v days, got %v", tc.want, volumes[0].Age)
+			}
+		})
+	}
+}
+
+func TestGoogleCloud_VolumeDelete_AttachedAgain(t *testing.T) {
+	ts, calls := newGCPDeleteServer(t, gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop"},"users":["` + gcpTestURL(testGCPZone+"/instances/vm-a") + `"]}`}, gcpReply{200, `{}`})
+	err := GoogleCloud{}.VolumeDelete(newGCPCtx(ts), core.Volume{VendorID: testGCPZone + "/disks/disk-a/1001", Tags: []string{"c66-stack=shop"}})
+	if err == nil || !strings.Contains(err.Error(), "attached") {
+		t.Errorf("want a refusal because it is attached, got %v", err)
+	}
+	if got := calls(); len(got) != 1 {
+		t.Errorf("want no delete, got %v", got)
+	}
+}
+
+func TestGCPKeepReason(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   string
+	}{
+		{"no labels", nil, "no c66-stack label"},
+		{"other labels only", map[string]string{"c66-app": "shop", "team": "core"}, "no c66-stack label"},
+		{"empty label", map[string]string{"c66-stack": ""}, "no c66-stack label"},
+		{"labelled", map[string]string{"c66-stack": "shop"}, ""},
+		{"longest value that is surely complete", map[string]string{"c66-stack": strings.Repeat("a", 62)}, ""},
+		// the part that was cut off could have said permanent
+		{"value at Google's limit", map[string]string{"c66-stack": strings.Repeat("a", 63)}, "c66-stack label may be cut off"},
+		{"limit counted in characters", map[string]string{"c66-stack": strings.Repeat("é", 62)}, ""},
+	}
+	for _, tc := range cases {
+		if got := gcpKeepReason(tc.labels); got != tc.want {
+			t.Errorf("%s: want %q, got %q", tc.name, tc.want, got)
+		}
 	}
 }
 
@@ -203,9 +308,12 @@ func TestGoogleCloud_Delete_OnlyTheListedResource(t *testing.T) {
 		current gcpReply
 		wantErr string // empty when the resource must be deleted
 	}{
-		{"unchanged", gcpReply{200, `{"id":"1001","labels":{"team":"core","env":"test"}}`}, ""},
-		{"recreated under the same name", gcpReply{200, `{"id":"1002","labels":{"team":"core","env":"test"}}`}, "1002"},
-		{"label added", gcpReply{200, `{"id":"1001","labels":{"team":"core","env":"test","keep":"permanent"}}`}, "keep=permanent"},
+		{"unchanged", gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop","keep":"no"}}`}, ""},
+		{"recreated under the same name", gcpReply{200, `{"id":"1002","labels":{"c66-stack":"shop","keep":"no"}}`}, "1002"},
+		{"label added", gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop","keep":"no","life":"permanent"}}`}, "life=permanent"},
+		{"label value changed", gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop","keep":"permanent"}}`}, "keep=permanent"},
+		{"stack renamed", gcpReply{200, `{"id":"1001","labels":{"c66-stack":"permanent-shop","keep":"no"}}`}, "c66-stack=permanent-shop"},
+		{"stack label removed", gcpReply{200, `{"id":"1001","labels":{"keep":"no"}}`}, "no c66-stack label"},
 		{"already gone", gcpReply{404, `{"error":{"code":404,"message":"was not found"}}`}, "was not found"},
 	}
 	for _, resource := range resources {
@@ -214,7 +322,7 @@ func TestGoogleCloud_Delete_OnlyTheListedResource(t *testing.T) {
 				ts, calls := newGCPDeleteServer(t, tc.current, gcpReply{200, `{"name":"operation-1","status":"RUNNING"}`})
 				vendorID := resource.path + "/1001"
 
-				err := resource.delete(newGCPCtx(ts), vendorID, []string{"env=test", "team=core"})
+				err := resource.delete(newGCPCtx(ts), vendorID, []string{"c66-stack=shop", "keep=no"})
 
 				wantCalls := []string{"GET /projects/test-project/" + resource.path}
 				if tc.wantErr == "" {
@@ -247,8 +355,11 @@ func TestGoogleCloud_ServerDelete_KeepsMarkedDisks(t *testing.T) {
 	attached := func(source string) string {
 		return `{"type":"PERSISTENT","autoDelete":true,"deviceName":"data","source":"` + source + `"}`
 	}
-	unmarked := gcpReply{200, `{"id":"2001","labels":{"team":"core"}}`}
-	permanent := gcpReply{200, `{"id":"2002","labels":{"keep":"permanent"}}`}
+	labelled := func(label string) gcpReply {
+		return gcpReply{200, `{"id":"2001","labels":{"c66-stack":"shop",` + label + `}}`}
+	}
+	unmarked := labelled(`"team":"core"`)
+	permanent := labelled(`"keep":"permanent"`)
 
 	cases := []struct {
 		name    string
@@ -259,13 +370,19 @@ func TestGoogleCloud_ServerDelete_KeepsMarkedDisks(t *testing.T) {
 	}{
 		{"permanent label", attached(gcpTestURL(zonal)), map[string]gcpReply{zonal: permanent}, []string{zonal}, zonal},
 		{"permanent inside a label value", attached(gcpTestURL(zonal)),
-			map[string]gcpReply{zonal: {200, `{"labels":{"keep":"shop-Permanent"}}`}}, []string{zonal}, zonal},
+			map[string]gcpReply{zonal: labelled(`"keep":"shop-Permanent"`)}, []string{zonal}, zonal},
 		{"sample stack label", attached(gcpTestURL(zonal)),
 			map[string]gcpReply{zonal: {200, `{"labels":{"c66-stack":"sample"}}`}}, []string{zonal}, zonal},
 		{"sample under any label key", attached(gcpTestURL(zonal)),
-			map[string]gcpReply{zonal: {200, `{"labels":{"env":"sample"}}`}}, []string{zonal}, zonal},
+			map[string]gcpReply{zonal: labelled(`"env":"sample"`)}, []string{zonal}, zonal},
 		{"permanent as a label key", attached(gcpTestURL(zonal)),
-			map[string]gcpReply{zonal: {200, `{"labels":{"permanent":"yes"}}`}}, []string{zonal}, zonal},
+			map[string]gcpReply{zonal: labelled(`"permanent":"yes"`)}, []string{zonal}, zonal},
+		{"no stack label", attached(gcpTestURL(zonal)),
+			map[string]gcpReply{zonal: {200, `{"id":"2001","labels":{"team":"core"}}`}}, []string{zonal}, "no c66-stack label"},
+		{"boot disk", `{"type":"PERSISTENT","boot":true,"autoDelete":true,"source":"` + gcpTestURL(zonal) + `"}`,
+			map[string]gcpReply{zonal: permanent}, []string{zonal}, zonal},
+		{"after disks that need no check", `{"type":"SCRATCH","autoDelete":true},{"type":"PERSISTENT","autoDelete":false},` + attached(gcpTestURL(zonal)),
+			map[string]gcpReply{zonal: permanent}, []string{zonal}, zonal},
 		{"marker in the name", attached(gcpTestURL(named)), map[string]gcpReply{named: unmarked}, []string{named}, named},
 		{"regional disk", attached(gcpTestURL(regional)), map[string]gcpReply{regional: permanent}, []string{regional}, regional},
 		{"second of two disks", attached(gcpTestURL(zonal)) + "," + attached(gcpTestURL(second)),
@@ -284,7 +401,7 @@ func TestGoogleCloud_ServerDelete_KeepsMarkedDisks(t *testing.T) {
 			map[string]gcpReply{zonal: unmarked, regional: unmarked}, []string{zonal, regional}, ""},
 		// long has no effect on disks in main either
 		{"long label", attached(gcpTestURL(zonal)),
-			map[string]gcpReply{zonal: {200, `{"labels":{"keep":"long"}}`}}, []string{zonal}, ""},
+			map[string]gcpReply{zonal: labelled(`"keep":"long"`)}, []string{zonal}, ""},
 		{"marked disk that outlives the server", `{"type":"PERSISTENT","autoDelete":false,"source":"` + gcpTestURL(zonal) + `"}`,
 			map[string]gcpReply{zonal: permanent}, nil, ""},
 		{"local SSD", `{"type":"SCRATCH","autoDelete":true,"deviceName":"local-ssd-0"}`, nil, nil, ""},
@@ -296,7 +413,7 @@ func TestGoogleCloud_ServerDelete_KeepsMarkedDisks(t *testing.T) {
 					return gcpReply{200, `{"name":"operation-1","status":"RUNNING"}`}
 				}
 				if path == project+server {
-					return gcpReply{200, `{"id":"1001","disks":[` + tc.disks + `]}`}
+					return gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop"},"disks":[` + tc.disks + `]}`}
 				}
 				if reply, ok := tc.replies[strings.TrimPrefix(path, project)]; ok {
 					return reply
@@ -304,7 +421,7 @@ func TestGoogleCloud_ServerDelete_KeepsMarkedDisks(t *testing.T) {
 				return gcpReply{404, `{"error":{"code":404,"message":"was not found"}}`}
 			})
 
-			err := GoogleCloud{}.ServerDelete(newGCPCtx(ts), core.Server{VendorID: server + "/1001"})
+			err := GoogleCloud{}.ServerDelete(newGCPCtx(ts), core.Server{VendorID: server + "/1001", Tags: []string{"c66-stack=shop"}})
 
 			wantCalls := []string{"GET " + project + server}
 			for _, disk := range tc.fetched {
@@ -372,12 +489,13 @@ func TestGoogleCloud_Delete_SurfacesRefusal(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ts, _ := newGCPDeleteServer(t, gcpReply{200, `{"id":"1001"}`}, tc.reply)
+			ts, _ := newGCPDeleteServer(t, gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop"}}`}, tc.reply)
 			ctx := newGCPCtx(ts)
+			tags := []string{"c66-stack=shop"}
 			for call, err := range map[string]error{
-				"ServerDelete":          GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a/1001"}),
-				"zonal VolumeDelete":    GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a/1001"}),
-				"regional VolumeDelete": GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "regions/r/disks/disk-b/1001"}),
+				"ServerDelete":          GoogleCloud{}.ServerDelete(ctx, core.Server{VendorID: "zones/z/instances/vm-a/1001", Tags: tags}),
+				"zonal VolumeDelete":    GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "zones/z/disks/disk-a/1001", Tags: tags}),
+				"regional VolumeDelete": GoogleCloud{}.VolumeDelete(ctx, core.Volume{VendorID: "regions/r/disks/disk-b/1001", Tags: tags}),
 			} {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Errorf("%s: want an error containing %q, got %v", call, tc.want, err)
@@ -424,6 +542,8 @@ func TestGoogleCloud_ProjectLock(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	const secret = "fake-private-key"
+	const secretKey = `{"type":"service_account","project_id":"test-project","private_key":"` + secret + `"}`
 	cases := []struct {
 		name, project, credentials, want string
 	}{
@@ -433,6 +553,9 @@ func TestGoogleCloud_ProjectLock(t *testing.T) {
 		{"credentials without a project", "test-project", `{"type":"service_account"}`, `key belongs to project ""`},
 		{"key belongs to another project", "test-project", `{"type":"service_account","project_id":"other-project"}`, `key belongs to project "other-project"`},
 		{"not a service account key", "test-project", `{"type":"authorized_user","project_id":"test-project"}`, "not a service account key"},
+		{"key pasted as the project", secretKey, secretKey, `key belongs to project "test-project"`},
+		{"key for another project", "test-project", strings.Replace(secretKey, "test-project", "other-project", 1), `key belongs to project "other-project"`},
+		{"broken key", "test-project", secretKey + "}", "not a service account key"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -452,6 +575,9 @@ func TestGoogleCloud_ProjectLock(t *testing.T) {
 			} {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Errorf("%s: want an error containing %q, got %v", call, tc.want, err)
+				}
+				if err != nil && strings.Contains(err.Error(), secret) {
+					t.Errorf("%s: the error prints the private key", call)
 				}
 			}
 		})
@@ -535,6 +661,27 @@ func TestGoogleCloud_AuthenticatesWithTheConfiguredKey(t *testing.T) {
 	}
 	if want := "https://www.googleapis.com/auth/compute"; claims.Scope != want {
 		t.Errorf("want only scope %q, got %q", want, claims.Scope)
+	}
+}
+
+// a marker typed by hand counts wherever it stands in a label, because missing it means a delete.
+func TestGCPTags_MarkersFromLabels(t *testing.T) {
+	cases := []struct {
+		key, value string
+		want       []string
+	}{
+		{"keep", "permanent", []string{"C66-STACK=permanent", "keep=permanent"}},
+		{"permanent", "true", []string{"C66-STACK=permanent", "permanent=true"}},
+		{"permanent", "", []string{"C66-STACK=permanent", "permanent="}},
+		{"c66-stack", "mypermanentshop", []string{"C66-STACK=permanent", "c66-stack=mypermanentshop"}},
+		{"env", "sample", []string{"C66-STACK=sample", "env=sample"}},
+		{"c66-stack", "long-test", []string{"C66-STACK=long", "c66-stack=long-test"}},
+		{"c66-stack", "shop", []string{"c66-stack=shop"}},
+	}
+	for _, tc := range cases {
+		if got := gcpTags("vm-a", map[string]string{tc.key: tc.value}); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s=%s: want %v, got %v", tc.key, tc.value, tc.want, got)
+		}
 	}
 }
 

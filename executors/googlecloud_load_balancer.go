@@ -33,18 +33,20 @@ const (
 	gcpKindInstanceGroup  = "instanceGroups"
 )
 
-// gcpLBDeleteOrder puts users before what they use: Google refuses to delete a part
-// that another one still references.
-var gcpLBDeleteOrder = []string{
-	gcpKindForwardingRule,
-	gcpKindHTTPSProxy,
-	gcpKindHTTPProxy,
-	gcpKindCertificate,
-	gcpKindAddress,
-	gcpKindURLMap,
-	gcpKindBackendService,
-	gcpKindHealthCheck,
-	gcpKindInstanceGroup,
+// gcpLBDeleteStages puts users before what they use, as Google demands. Every stage starts with a new check, which
+// needs the instance group to see a server that joined, and the reserved IP for its label: those two go last.
+var gcpLBDeleteStages = [][]string{
+	{
+		gcpKindForwardingRule,
+		gcpKindHTTPSProxy,
+		gcpKindHTTPProxy,
+		gcpKindCertificate,
+		gcpKindURLMap,
+		gcpKindBackendService,
+		gcpKindHealthCheck,
+	},
+	{gcpKindInstanceGroup},
+	{gcpKindAddress},
 }
 
 const (
@@ -96,7 +98,8 @@ func (g GoogleCloud) LoadBalancersGet(ctx context.Context, flagMock bool) ([]cor
 	return result, nil
 }
 
-// LoadBalancerDelete removes every part of the load balancer and waits for each to be gone.
+// LoadBalancerDelete removes every part of the load balancer and waits for each to be gone. After a
+// failure the reserved IP stays, so the next run still finds the label and can finish.
 func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.LoadBalancer) error {
 	service, project, err := g.client(ctx)
 	if err != nil {
@@ -105,32 +108,58 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 	ctx, cancel := context.WithTimeout(ctx, gcpLBDeleteTimeout)
 	defer cancel()
 
-	// deleting earlier load balancers can take minutes, so check again what main judged
+	for stage, kinds := range gcpLBDeleteStages {
+		parts, err := checkedGCPLoadBalancerParts(ctx, service, project, loadBalancer)
+		if err != nil && stage == 0 {
+			return err // nothing is deleted yet
+		}
+		if err == nil {
+			err = deleteGCPLBParts(ctx, service, project, parts, kinds)
+		}
+		if err != nil {
+			return fmt.Errorf("not finished: %w", err)
+		}
+	}
+	return nil
+}
+
+// checkedGCPLoadBalancerParts lists the load balancer again and returns its parts, or an error when it may no
+// longer be deleted: what main judged can be minutes old, and a released IP cannot be taken back.
+func checkedGCPLoadBalancerParts(ctx context.Context, service *compute.Service, project string, judged core.LoadBalancer) ([]gcpLBPart, error) {
 	balancers, err := listGCPLoadBalancers(ctx, service, project)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	balancer, ok := balancers[loadBalancer.Name]
+	current, ok := balancers[judged.Name]
 	if !ok {
-		return fmt.Errorf("google cloud load balancer %q not found", loadBalancer.Name)
+		return nil, fmt.Errorf("google cloud load balancer %q not found", judged.Name)
 	}
-	if balancer.InstanceCount == gcpUnknownCount {
-		return fmt.Errorf("not deleting %s: its instance count is now unknown", balancer.Name)
+	if current.KeepReason != "" {
+		return nil, fmt.Errorf("not deleting %s: %s", current.Name, current.KeepReason)
 	}
-	if balancer.InstanceCount > 0 {
-		return fmt.Errorf("not deleting %s: it now has %d instances", balancer.Name, balancer.InstanceCount)
+	if current.InstanceCount == gcpUnknownCount {
+		return nil, fmt.Errorf("not deleting %s: its instance count is now unknown", current.Name)
+	}
+	if current.InstanceCount > 0 {
+		return nil, fmt.Errorf("not deleting %s: it now has %d instances", current.Name, current.InstanceCount)
 	}
 	// age only grows, unless a part was added or its timestamp became unusable
-	if balancer.Age < loadBalancer.Age {
-		return fmt.Errorf("not deleting %s: a part is newer than when it was listed, or has no usable creation time", balancer.Name)
+	if current.Age < judged.Age {
+		return nil, fmt.Errorf("not deleting %s: a part is newer than when it was listed, or has no usable creation time", current.Name)
 	}
-	if !slices.Equal(balancer.Tags, loadBalancer.Tags) {
-		return fmt.Errorf("not deleting %s: its tags changed from %v to %v", balancer.Name, loadBalancer.Tags, balancer.Tags)
+	// only new tags count: a forwarding rule takes its own along, and a lost stack label is refused above
+	isNew := func(tag string) bool { return !slices.Contains(judged.Tags, tag) }
+	if slices.ContainsFunc(current.Tags, isNew) {
+		return nil, fmt.Errorf("not deleting %s: its tags changed from %v to %v", current.Name, judged.Tags, current.Tags)
 	}
+	return current.parts, nil
+}
 
+// deleteGCPLBParts deletes the parts of the given kinds, in the order of the kinds.
+func deleteGCPLBParts(ctx context.Context, service *compute.Service, project string, parts []gcpLBPart, kinds []string) error {
 	var failures []error
-	for _, kind := range gcpLBDeleteOrder {
-		for _, part := range balancer.parts {
+	for _, kind := range kinds {
+		for _, part := range parts {
 			if part.kind != kind {
 				continue
 			}
@@ -139,7 +168,7 @@ func (g GoogleCloud) LoadBalancerDelete(ctx context.Context, loadBalancer core.L
 				failures = append(failures, fmt.Errorf("stopped with parts left, the next one is %s/%s: %w", part.kind, part.name, ctx.Err()))
 				return errors.Join(failures...)
 			}
-			// keep going after a failure: every part left behind can cost money, the reserved IP above all
+			// keep going after a failure: every part left behind can cost money
 			if err := deleteGCPLBPart(ctx, service, project, part); err != nil {
 				failures = append(failures, fmt.Errorf("%s/%s: %w", part.kind, part.name, err))
 			}
@@ -194,7 +223,10 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 				listing.warn(ctx, gcpKindAddress, page.Warning.Code, page.Warning.Message)
 			}
 			for _, address := range page.Items {
-				listing.add(ctx, gcpLBPart{kind: gcpKindAddress, name: address.Name}, address.CreationTimestamp, address.Labels)
+				balancer := listing.add(ctx, gcpLBPart{kind: gcpKindAddress, name: address.Name}, address.CreationTimestamp, address.Labels)
+				if balancer != nil {
+					balancer.KeepReason = gcpKeepReason(address.Labels)
+				}
 			}
 			return nil
 		}),
@@ -218,7 +250,13 @@ func listGCPLoadBalancers(ctx context.Context, service *compute.Service, project
 				listing.warn(ctx, gcpKindBackendService, page.Warning.Code, page.Warning.Message)
 			}
 			for _, backendService := range page.Items {
-				balancer := listing.add(ctx, gcpLBPart{kind: gcpKindBackendService, name: backendService.Name}, backendService.CreationTimestamp, nil)
+				var links []string
+				// Cloud 66 sets none of these, and they can answer visitors without any server
+				if backendService.EnableCDN || backendService.SecurityPolicy != "" ||
+					backendService.EdgeSecurityPolicy != "" || backendService.DynamicForwarding != nil {
+					links = []string{""}
+				}
+				balancer := listing.add(ctx, gcpLBPart{kind: gcpKindBackendService, name: backendService.Name}, backendService.CreationTimestamp, nil, links...)
 				if balancer == nil {
 					continue
 				}
@@ -291,8 +329,12 @@ func (l *gcpLBListing) add(ctx context.Context, part gcpLBPart, created string, 
 	balancer, ok := l.balancers[name]
 	if !ok {
 		balancer = &gcpLoadBalancer{
-			LoadBalancer: core.LoadBalancer{Name: name, Age: age, Region: "global", Type: "googlecloud"},
-			groups:       map[string]bool{},
+			LoadBalancer: core.LoadBalancer{
+				Name: name, Age: age, Region: "global", Type: "googlecloud",
+				// only its reserved IP can lift this: Cloud 66 replaces forwarding rules when SSL changes
+				KeepReason: gcpKeepReason(nil),
+			},
+			groups: map[string]bool{},
 		}
 		l.balancers[name] = balancer
 	}

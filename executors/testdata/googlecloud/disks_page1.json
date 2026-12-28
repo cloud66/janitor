@@ -1,6 +1,8 @@
 {
   "kind": "compute#diskAggregatedList",
   "nextPageToken": "page-2",
+  "warning": {"code": "UNREACHABLE", "message": "some zones did not answer"},
+  "unreachables": ["zones/asia-east1-a"],
   "items": {
     "zones/us-central1-a": {
       "disks": [
@@ -14,7 +16,7 @@
           "id": "2002",
           "name": "orphan-disk",
           "creationTimestamp": "2024-01-01T00:00:00.000-08:00",
-          "labels": {"env": "test"}
+          "labels": {"env": "test", "c66-stack": "shop"}
         }
       ]
     }

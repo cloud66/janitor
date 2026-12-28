@@ -17,8 +17,21 @@ janitor --action=delete --clouds=googlecloud --mock=false --yes
 ```
 
 The other clouds read `JANITOR_DO_PAT`, `JANITOR_AWS_ACCESS_KEY_ID` with `JANITOR_AWS_SECRET_ACCESS_KEY`, `JANITOR_VULTR_PAT` and `JANITOR_HETZNER_PAT`.
+When one of the two AWS values is empty, janitor uses whatever AWS login the machine has.
 
-## Google Cloud setup
+| Setting | Default | Meaning |
+|---|---|---|
+| `--max-age-regular` or `MAX_AGE_NORMAL` | 0.38 | days until an unmarked server is deleted (0.38 is about 9 hours) |
+| `--max-age-long` or `MAX_AGE_LONG` | 5 | days until a server marked `long` is deleted, never sooner than an unmarked one |
+| `--ssh-keys-keep-count` or `SSH_KEYS_KEEP_COUNT` | 10 | number of generated SSH keys to keep |
+
+janitor stops before it touches any cloud when one of these cannot be read, when an age limit is not above 0, or when there are stray words between or after the flags.
+
+## Google Cloud
+
+This section is about Google Cloud only. The other clouds have no label rule: there, every server that is old enough and not marked is deleted.
+
+### Setup
 
 - `JANITOR_GCP_CREDENTIALS`: a service account key in JSON format. It is read from the environment only.
 - `JANITOR_GCP_PROJECT` or `--gcp-project`: the project to clean, for example `my-project`. It must be the key's own project, otherwise janitor refuses to list or delete anything.
@@ -29,32 +42,52 @@ The service account needs these permissions:
 - `get` on `compute.instances` and `compute.disks`
 - `compute.globalOperations.get` and `compute.zoneOperations.get`
 
-**Make a mock run first in any project, and read its output.**
+### Only what has a `c66-stack` label is deleted
 
-## What gets deleted, and what is kept
+janitor deletes a server, a disk or a load balancer only when it has the label `c66-stack`, with the name of its stack as the value.
+Everything else is kept and shown as `skipped (no c66-stack label)`: VMs made by hand, VMs registered with Cloud 66, extra data disks, and everything from before Cloud 66 set this label.
+**Until Cloud 66 sets the label, janitor deletes nothing on Google Cloud.**
 
-On Google Cloud, a marker is `permanent`, `long` or `sample`.
-It counts when it appears anywhere in a server or disk name.
-For `permanent` and `long`, it also counts as the value of any label.
-For `sample`, the only label that counts is `c66-stack`.
+What the label has to look like:
 
-Cloud 66 drops everything up to the last slash of a stack name, so janitor cannot see the marker of a stack named `permanent/shop`.
-To keep such a stack, put a label with the value `permanent` on its servers and their disks.
-Every server and disk added to that stack later needs the label too.
+- It holds the stack's **current** name, so it changes when the stack is renamed.
+- A character that Google does not allow in a label becomes a dash. No part of the name is left out: `permanent/shop` becomes `permanent-shop`.
+- A value of 63 characters, Google's limit, counts as cut off. janitor keeps the resource, because the missing part could have said `permanent`.
+- A load balancer carries it on its reserved IP. A label on a forwarding rule is not enough, because Cloud 66 replaces that rule when SSL changes.
+- A server names the stack that owns it. For an application on a cluster that is the cluster, so a permanent application needs a marker of its own on those servers, for example a label `c66-keep=permanent`.
+
+### What is kept in spite of the label
+
+The markers `permanent`, `long` and `sample` count anywhere in the name of a server or disk, and anywhere in a label, its key included. `permanent=true` and `env=sample` both work.
 
 | Marker | Server | Disk | Load balancer |
 |---|---|---|---|
-| `permanent` | kept | kept | kept, by label only (see below) |
-| `long` | deleted after 5 days | no effect | no effect |
-| `sample` | kept | kept | no effect |
+| `permanent` | kept | kept | kept |
+| `long` | deleted after the long limit | no effect | no effect |
+| `sample` | kept | kept | kept |
 
-- **Servers** without a marker are deleted after 0.38 days (about 9 hours). `--max-age-regular` and `--max-age-long` change both limits.
-  janitor also keeps a server when Google would delete a disk along with it that is marked `permanent` or `sample`, or that janitor cannot check.
-  For these disks the match is wider than above: `permanent` and `sample` count anywhere in the disk's name or in any label, its key included, so `env=sample` keeps the server.
-  Only a live run checks this: a mock run still shows such a server as deleted.
-- **Disks** are deleted when they are not attached and are older than one hour.
-- **Load balancers** are deleted when they have no servers and are older than one hour. Only those with Cloud 66 part names (`lb<number>-...`) are considered.
+For a load balancer, only the labels of its reserved IP and forwarding rules count, because its name never shows its stack.
 
-A load balancer's name never shows its stack.
-An empty one is kept only by a label with the value `permanent` on its reserved IP or on a forwarding rule.
-When a listing is incomplete, or traffic goes to something janitor does not recognise, it cannot tell that a load balancer is empty and keeps it.
+### What is deleted
+
+- **Servers** with the label and without a marker, once they are older than the regular limit.
+  janitor keeps a server when Google would delete a disk along with it that has no `c66-stack` label, is marked `permanent` or `sample`, or cannot be checked.
+- **Disks** with the label that are not attached, one hour after they were made or last detached.
+  Google deletes a disk's instant snapshots with it, whatever their labels.
+- **Load balancers** with the label that have no servers, once their newest part is older than one hour. Their reserved IP is released.
+  That hour is the age of the load balancer, not the time it has been empty: **one run that finds an old load balancer without servers deletes it**, also when its only server is just being replaced.
+  When a listing is incomplete, or something other than its own servers could answer visitors, janitor cannot tell that it is empty and keeps it.
+  The reserved IP goes last. If a delete fails halfway, the IP stays and the next run finishes the job.
+
+### Before the first live run
+
+**Make a mock run first in any project, and read its output.** It differs from a live run in two ways:
+
+- A live run deletes servers first, so a load balancer or disk that the mock run shows as in use by those servers can be deleted in the same run or the next one.
+- Only a live run checks the disks that would go along with a server, so the mock run can show a server as deleted that a live run keeps.
+
+Do these steps in this order before Google Cloud joins a scheduled job, because a job that already runs with `--yes` is live from its first run:
+
+1. Cloud 66 sets the label on everything it creates, and changes it when a stack is renamed.
+2. Check in the project that servers, disks and reserved IPs of permanent stacks have a label with `permanent` in it.
+3. Make a mock run and read it.

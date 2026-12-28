@@ -1,6 +1,8 @@
 {
   "kind": "compute#instanceAggregatedList",
   "nextPageToken": "page-2",
+  "warning": {"code": "UNREACHABLE", "message": "some zones did not answer"},
+  "unreachables": ["zones/asia-east1-a"],
   "items": {
     "zones/us-central1-a": {
       "instances": [
@@ -9,7 +11,7 @@
           "name": "c66shopweb-abc",
           "status": "RUNNING",
           "creationTimestamp": "2024-01-01T00:00:00.000-08:00",
-          "labels": {"team": "core", "env": "test"}
+          "labels": {"team": "core", "env": "test", "c66-stack": "shop"}
         }
       ]
     },

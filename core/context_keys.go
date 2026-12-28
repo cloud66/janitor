@@ -49,8 +49,8 @@ const (
 // case-insensitively so "C66-STACK" and "c66-stack" both hit.
 const TagKeyC66Stack = "C66-STACK"
 
-// tag-value markers used by the janitor classification logic. compared via
-// case-insensitive substring match against resource names and tag values.
+// markers used by the janitor classification logic, compared case-insensitively. main matches permanent and
+// long as whole words in names and tag values, and sample anywhere in the value of TagKeyC66Stack.
 const (
 	TagPermanent = "permanent"
 	TagLong      = "long"

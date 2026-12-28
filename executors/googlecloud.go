@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloud66/janitor/core"
 	"google.golang.org/api/compute/v1"
@@ -29,6 +31,13 @@ const (
 	gcpKindDisk     = "disks"
 )
 
+const (
+	// core.TagKeyC66Stack in lowercase, because Google allows nothing else in a label
+	gcpStackLabel = "c66-stack"
+	// Google's limit for a label value, in characters
+	gcpMaxLabelLength = 63
+)
+
 // ServersGet returns all VMs in the project, across every zone.
 func (g GoogleCloud) ServersGet(ctx context.Context, vendorIDs []string, regions []string) ([]core.Server, error) {
 	service, project, err := g.client(ctx)
@@ -38,6 +47,12 @@ func (g GoogleCloud) ServersGet(ctx context.Context, vendorIDs []string, regions
 
 	result := make([]core.Server, 0)
 	err = service.Instances.AggregatedList(project).Pages(ctx, func(page *compute.InstanceAggregatedList) error {
+		if page.Warning != nil {
+			warnGCPScope(ctx, "instances", page.Warning.Code, page.Warning.Message)
+		}
+		for _, scope := range page.Unreachables {
+			warnGCPScope(ctx, scope, "UNREACHABLE", "Google could not reach it")
+		}
 		for scope, list := range page.Items {
 			if list.Warning != nil {
 				warnGCPScope(ctx, scope, list.Warning.Code, list.Warning.Message)
@@ -49,12 +64,13 @@ func (g GoogleCloud) ServersGet(ctx context.Context, vendorIDs []string, regions
 					state = "STOPPED"
 				}
 				result = append(result, core.Server{
-					VendorID: gcpVendorID(scope, gcpKindInstance, instance.Name, instance.Id),
-					Name:     instance.Name,
-					Age:      gcpAge(ctx, "server", instance.Name, instance.CreationTimestamp),
-					Region:   gcpLocation(scope),
-					State:    state,
-					Tags:     gcpTags(instance.Name, instance.Labels),
+					VendorID:   gcpVendorID(scope, gcpKindInstance, instance.Name, instance.Id),
+					Name:       instance.Name,
+					Age:        gcpAge(ctx, "server", instance.Name, instance.CreationTimestamp),
+					Region:     gcpLocation(scope),
+					State:      state,
+					Tags:       gcpTags(instance.Name, instance.Labels),
+					KeepReason: gcpKeepReason(instance.Labels),
 				})
 			}
 		}
@@ -84,7 +100,7 @@ func (g GoogleCloud) ServerDelete(ctx context.Context, server core.Server) error
 	if err != nil {
 		return fmt.Errorf("not deleting %s: %w", server.VendorID, err)
 	}
-	if err := checkGCPUnchanged(server.VendorID, listed, server.Tags, instance.Id, instance.Labels); err != nil {
+	if err := checkGCPDeletable(server.VendorID, listed, server.Tags, instance.Id, instance.Labels); err != nil {
 		return err
 	}
 	if err := checkGCPDisksDeletable(ctx, service, project, server.VendorID, instance.Disks); err != nil {
@@ -122,18 +138,25 @@ func (g GoogleCloud) VolumesGet(ctx context.Context) ([]core.Volume, error) {
 
 	result := make([]core.Volume, 0)
 	err = service.Disks.AggregatedList(project).Pages(ctx, func(page *compute.DiskAggregatedList) error {
+		if page.Warning != nil {
+			warnGCPScope(ctx, "disks", page.Warning.Code, page.Warning.Message)
+		}
+		for _, scope := range page.Unreachables {
+			warnGCPScope(ctx, scope, "UNREACHABLE", "Google could not reach it")
+		}
 		for scope, list := range page.Items {
 			if list.Warning != nil {
 				warnGCPScope(ctx, scope, list.Warning.Code, list.Warning.Message)
 			}
 			for _, disk := range list.Disks {
 				result = append(result, core.Volume{
-					VendorID: gcpVendorID(scope, gcpKindDisk, disk.Name, disk.Id),
-					Name:     disk.Name,
-					Age:      gcpAge(ctx, "volume", disk.Name, disk.CreationTimestamp),
-					Region:   gcpLocation(scope),
-					Attached: len(disk.Users) > 0,
-					Tags:     gcpTags(disk.Name, disk.Labels),
+					VendorID:   gcpVendorID(scope, gcpKindDisk, disk.Name, disk.Id),
+					Name:       disk.Name,
+					Age:        gcpDiskAge(ctx, disk),
+					Region:     gcpLocation(scope),
+					Attached:   len(disk.Users) > 0,
+					Tags:       gcpTags(disk.Name, disk.Labels),
+					KeepReason: gcpKeepReason(disk.Labels),
 				})
 			}
 		}
@@ -159,8 +182,11 @@ func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error
 	if err != nil {
 		return fmt.Errorf("not deleting %s: %w", volume.VendorID, err)
 	}
-	if err := checkGCPUnchanged(volume.VendorID, listed, volume.Tags, disk.Id, disk.Labels); err != nil {
+	if err := checkGCPDeletable(volume.VendorID, listed, volume.Tags, disk.Id, disk.Labels); err != nil {
 		return err
+	}
+	if len(disk.Users) > 0 {
+		return fmt.Errorf("not deleting %s: it is attached again", volume.VendorID)
 	}
 	if listed.scopeType == "regions" {
 		return gcpDeleteResult(service.RegionDisks.Delete(project, listed.location, listed.name).Context(ctx).Do())
@@ -177,7 +203,7 @@ func getGCPDisk(ctx context.Context, service *compute.Service, project string, d
 }
 
 // checkGCPDisksDeletable refuses a server's delete when Google would delete a disk along with it
-// that is marked, or that cannot be checked: main judges the server without looking at its disks.
+// that must stay, or that cannot be checked: main judges the server without looking at its disks.
 func checkGCPDisksDeletable(ctx context.Context, service *compute.Service, project, serverID string, attached []*compute.AttachedDisk) error {
 	for _, attachment := range attached {
 		// a local SSD has no disk resource, so it cannot carry a marker
@@ -192,8 +218,8 @@ func checkGCPDisksDeletable(ctx context.Context, service *compute.Service, proje
 		if err != nil {
 			return fmt.Errorf("not deleting %s: cannot check disk %s, which would be deleted with it: %w", serverID, attachment.Source, err)
 		}
-		if marker := gcpDiskMarker(source.name, disk.Labels); marker != "" {
-			return fmt.Errorf("not deleting %s: disk %s would be deleted with it and is marked %s", serverID, attachment.Source, marker)
+		if reason := gcpDiskKeepReason(source.name, disk.Labels); reason != "" {
+			return fmt.Errorf("not deleting %s: disk %s would be deleted with it, but must stay: %s", serverID, attachment.Source, reason)
 		}
 	}
 	return nil
@@ -209,14 +235,31 @@ func parseGCPDiskSource(source, project string) (gcpResource, error) {
 	return gcpResource{scopeType: parts[1], location: parts[2], name: parts[4]}, nil
 }
 
-// gcpDiskMarker returns the tag that marks a disk as permanent or sample, or "". It matches wider than
-// main's own rules on purpose: a disk that main would keep must never be missed here.
-func gcpDiskMarker(name string, labels map[string]string) string {
-	for _, tag := range gcpTags(name, labels) {
-		lower := strings.ToLower(tag)
-		if strings.Contains(lower, core.TagPermanent) || strings.Contains(lower, core.TagSample) {
-			return tag
+// gcpDiskKeepReason says why a disk may not go along with its server, or "" when it may.
+// These are the rules that main applies to a detached disk.
+func gcpDiskKeepReason(name string, labels map[string]string) string {
+	if reason := gcpKeepReason(labels); reason != "" {
+		return reason
+	}
+	tags := gcpTags(name, labels)
+	for _, marker := range []string{core.TagPermanent, core.TagSample} {
+		if slices.Contains(tags, gcpMarkerTag(marker)) {
+			return "marked " + marker
 		}
+	}
+	return ""
+}
+
+// gcpKeepReason says why something with these labels must never be deleted, or "" when it may be.
+// Only Cloud 66 sets the stack label, so without it nobody knows what the resource is for.
+func gcpKeepReason(labels map[string]string) string {
+	stack := labels[gcpStackLabel]
+	if stack == "" {
+		return "no " + gcpStackLabel + " label"
+	}
+	// the part that was cut off could have said permanent
+	if utf8.RuneCountInString(stack) >= gcpMaxLabelLength {
+		return gcpStackLabel + " label may be cut off"
 	}
 	return ""
 }
@@ -258,11 +301,14 @@ func parseGCPVendorID(vendorID, kind string) (gcpResource, error) {
 	return gcpResource{scopeType: parts[0], location: parts[1], name: parts[3], id: id}, nil
 }
 
-// checkGCPUnchanged refuses a delete when the resource is no longer the one that main judged:
+// checkGCPDeletable refuses a delete when the resource must stay, or is no longer the one that main judged:
 // deletes go by name, and earlier ones can take long enough for a name to be reused.
-func checkGCPUnchanged(vendorID string, listed gcpResource, listedTags []string, currentID uint64, currentLabels map[string]string) error {
+func checkGCPDeletable(vendorID string, listed gcpResource, listedTags []string, currentID uint64, currentLabels map[string]string) error {
 	if currentID != listed.id {
 		return fmt.Errorf("not deleting %s: its name now belongs to another resource, with id %d", vendorID, currentID)
+	}
+	if reason := gcpKeepReason(currentLabels); reason != "" {
+		return fmt.Errorf("not deleting %s: %s", vendorID, reason)
 	}
 	if currentTags := gcpTags(listed.name, currentLabels); !slices.Equal(currentTags, listedTags) {
 		return fmt.Errorf("not deleting %s: its tags changed from %v to %v", vendorID, listedTags, currentTags)
@@ -286,6 +332,16 @@ func gcpAge(ctx context.Context, what, name, created string) float64 {
 	return time.Since(createdAt).Hours() / 24.0
 }
 
+// gcpDiskAge counts from the last detach when there was one: a disk that is being moved to another
+// server is detached for a moment, however old it is.
+func gcpDiskAge(ctx context.Context, disk *compute.Disk) float64 {
+	age := gcpAge(ctx, "volume", disk.Name, disk.CreationTimestamp)
+	if disk.LastDetachTimestamp == "" {
+		return age
+	}
+	return math.Min(age, gcpAge(ctx, "volume", disk.Name, disk.LastDetachTimestamp))
+}
+
 // warnGCPScope surfaces a listing problem and reports whether results are missing. Every
 // empty zone or region carries NO_RESULTS_ON_PAGE, which is not a problem.
 func warnGCPScope(ctx context.Context, scope, code, message string) bool {
@@ -296,21 +352,27 @@ func warnGCPScope(ctx context.Context, scope, code, message string) bool {
 	return true
 }
 
-// gcpTags converts labels to sorted "key=value" tags, plus any marker found in the name.
+// gcpTags converts labels to sorted "key=value" tags, plus one that main understands for every marker found.
 func gcpTags(name string, labels map[string]string) []string {
 	result := make([]string, 0, len(labels))
 	for key, value := range labels {
 		result = append(result, key+"="+value)
 	}
-	// Cloud 66 glues words together (c66<stack><server>-<random>), so main's word matching misses these.
-	// it also cuts a stack name up to its last slash, c66 included: scan every name, but "permanent/shop" stays unseen
+	// main matches whole words in label values, which misses names that Cloud 66 glues together
+	// (c66<stack><server>-<random>) and labels such as permanent=true
+	text := strings.ToLower(name + " " + strings.Join(result, " "))
 	for _, marker := range []string{core.TagPermanent, core.TagLong, core.TagSample} {
-		if strings.Contains(name, marker) {
-			result = append(result, core.TagKeyC66Stack+"="+marker)
+		if strings.Contains(text, marker) {
+			result = append(result, gcpMarkerTag(marker))
 		}
 	}
 	sort.Strings(result)
 	return result
+}
+
+// gcpMarkerTag is the tag form in which main finds every marker, sample included.
+func gcpMarkerTag(marker string) string {
+	return core.TagKeyC66Stack + "=" + marker
 }
 
 // gcpDeleteResult reports a refused request or an operation that has already
@@ -350,7 +412,8 @@ func (g GoogleCloud) client(ctx context.Context) (*compute.Service, string, erro
 		return nil, "", errors.New("google cloud credentials are not a service account key in JSON format")
 	}
 	if key.ProjectID != project {
-		return nil, "", fmt.Errorf("google cloud key belongs to project %q, not the configured %q", key.ProjectID, project)
+		// without the configured value, because a key can end up there by mistake
+		return nil, "", fmt.Errorf("google cloud key belongs to project %q, which is not the configured project", key.ProjectID)
 	}
 
 	opts := []option.ClientOption{

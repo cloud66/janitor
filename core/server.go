@@ -8,6 +8,8 @@ type Server struct {
 	Tags     []string
 	Region   string
 	State    string // "RUNNING|TERMINATED"
+	// why it must never be deleted, set by an executor whose cloud has such a rule; empty when only main's rules count
+	KeepReason string
 }
 
 // ServerSorter sorts servers by age.

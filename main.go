@@ -25,6 +25,8 @@ const (
 	actionDelete    = "delete"
 
 	//Defaults
+	defaultMaxAgeNormal    = 0.38
+	defaultMaxAgeLong      = 5.0
 	defaultSshKeyKeepCount = 10
 )
 
@@ -49,7 +51,8 @@ var (
 	flagGCPProject         string
 )
 
-// credentialFlags pairs each secret's flag with the environment variable used when the flag is not given.
+// credentialFlags pairs each flag that holds a secret, or could hold one by mistake as the project can,
+// with the environment variable used when the flag is not given.
 var credentialFlags = []struct {
 	value       *string
 	name        string
@@ -61,6 +64,7 @@ var credentialFlags = []struct {
 	{&flagAWSSecretAccessKey, "aws-secret-access-key", "JANITOR_AWS_SECRET_ACCESS_KEY", "AWS Secret Access Key"},
 	{&flagVultrPat, "vultr-pat", "JANITOR_VULTR_PAT", "Vultr Personal Access Token"},
 	{&flagHetznerPat, "hetzner-pat", "JANITOR_HETZNER_PAT", "Hetzner Personal Access Token"},
+	{&flagGCPProject, "gcp-project", "JANITOR_GCP_PROJECT", "Google Cloud project to clean. Must match the project of the service account key in JANITOR_GCP_CREDENTIALS"},
 }
 
 // registerCredentialFlags leaves the flags' defaults empty: --help and any mistyped
@@ -71,6 +75,26 @@ func registerCredentialFlags(fs *flag.FlagSet) {
 		// set before parsing, so that a given flag wins, even an empty one
 		*credential.value = os.Getenv(credential.env)
 	}
+}
+
+// fromEnv parses a setting from the environment, or returns fallback when it is not set.
+// A value that cannot be read stops the run: read as 0, it would delete everything.
+func fromEnv[T any](name string, fallback T, parse func(string) (T, error)) T {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := parse(value)
+	if err != nil {
+		refuse("Cannot read %s: %s.", name, err)
+	}
+	return parsed
+}
+
+// refuse stops janitor because of a mistake in its settings, before any cloud is touched.
+func refuse(format string, args ...any) {
+	_, _ = fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(2)
 }
 
 // requireYesGate returns "" when a delete run may proceed, or the operator-
@@ -104,8 +128,6 @@ func main() {
 	flag.StringVar(&flagAction, "action", "", "Action to perform: delete|stop|start")
 	//credentials
 	registerCredentialFlags(flag.CommandLine)
-	// JANITOR_GCP_CREDENTIALS is env-only: a flag value shows up in the process list
-	flag.StringVar(&flagGCPProject, "gcp-project", os.Getenv("JANITOR_GCP_PROJECT"), "Google Cloud project to clean. Must match the project of the service account key in JANITOR_GCP_CREDENTIALS")
 	//config
 	flag.BoolVar(&flagMock, "mock", strings.ToLower(os.Getenv("MOCK")) != "false", "Don't actually delete anything, just show what *would* happen")
 	// --yes must be passed explicitly on the command line for any live (non-
@@ -115,25 +137,11 @@ func main() {
 	flag.BoolVar(&flagYes, "yes", false, "Required CLI flag for non-mock deletions; --mock=false without --yes is rejected.")
 	flag.StringVar(&flagClouds, "clouds", "", "Clouds to work on (comma separated for multiple)")
 
-	var maxAgeNormal, maxAgeLong float64
-	var sshKeysKeepCount int
-	if os.Getenv("MAX_AGE_NORMAL") != "" {
-		maxAgeNormal, _ = strconv.ParseFloat(os.Getenv("MAX_AGE_NORMAL"), 64)
-	} else {
-		maxAgeNormal = 0.38
-	}
-	if os.Getenv("MAX_AGE_LONG") != "" {
-		maxAgeLong, _ = strconv.ParseFloat(os.Getenv("MAX_AGE_LONG"), 64)
-	} else {
-		maxAgeLong = 5.0
-	}
-	if os.Getenv("SSH_KEYS_KEEP_COUNT") != "" {
-		sshKeysKeepCountParsed, _ := strconv.ParseInt(os.Getenv("SSH_KEYS_KEEP_COUNT"), 10, 0)
-		sshKeysKeepCount = int(sshKeysKeepCountParsed)
-		if sshKeysKeepCount < 0 {
-			sshKeysKeepCount = defaultSshKeyKeepCount
-		}
-	} else {
+	parseDays := func(value string) (float64, error) { return strconv.ParseFloat(value, 64) }
+	maxAgeNormal := fromEnv("MAX_AGE_NORMAL", defaultMaxAgeNormal, parseDays)
+	maxAgeLong := fromEnv("MAX_AGE_LONG", defaultMaxAgeLong, parseDays)
+	sshKeysKeepCount := fromEnv("SSH_KEYS_KEEP_COUNT", defaultSshKeyKeepCount, strconv.Atoi)
+	if sshKeysKeepCount < 0 {
 		sshKeysKeepCount = defaultSshKeyKeepCount
 	}
 
@@ -141,6 +149,19 @@ func main() {
 	flag.Float64Var(&flagMaxAgeLong, "max-age-long", maxAgeLong, "Long allowed server age (days). Decimal allowed. Anything older will be deleted!")
 	flag.IntVar(&flagSshKeysKeepCount, "ssh-keys-keep-count", sshKeysKeepCount, "Number of non-user defined SSH keys to keep.")
 	flag.Parse()
+
+	// parsing stops at the first word that is not a flag, so a --mock=true after it would be ignored
+	if flag.NArg() > 0 {
+		// not printed, because a stray word can be a secret
+		refuse("Found %d unexpected word(s) after the flags. Write --flag=value, without a space.", flag.NArg())
+	}
+	// written this way round to refuse NaN too
+	if !(flagMaxAgeNormal > 0) {
+		refuse("--max-age-regular (or MAX_AGE_NORMAL) must be above 0, not %v.", flagMaxAgeNormal)
+	}
+	if !(flagMaxAgeLong > 0) {
+		refuse("--max-age-long (or MAX_AGE_LONG) must be above 0, not %v.", flagMaxAgeLong)
+	}
 
 	if flagAction == actionWebServer {
 		http.HandleFunc("/", handler)
@@ -168,6 +189,7 @@ func main() {
 	ctx = context.WithValue(ctx, core.VultrPatKey, flagVultrPat)
 	ctx = context.WithValue(ctx, core.HetznerPatKey, flagHetznerPat)
 	ctx = context.WithValue(ctx, core.GCPProjectKey, flagGCPProject)
+	// env-only: a flag value shows up in the process list
 	ctx = context.WithValue(ctx, core.GCPCredentialsKey, os.Getenv("JANITOR_GCP_CREDENTIALS"))
 	// AWS executor now reads typed ctx keys only (Phase 5 migration complete).
 	ctx = context.WithValue(ctx, core.AWSAccessKeyIDKey, flagAWSAccessKeyID)
@@ -377,7 +399,10 @@ func hasSampleTag(tags []string) bool {
 func deleteServers(ctx context.Context, cloud string, servers []core.Server) {
 	_ = cloud // retained for callers; sample-tag check now applies to all clouds.
 	for _, server := range servers {
-		if hasSampleTag(server.Tags) {
+		if server.KeepReason != "" {
+			printServer(server, "KEEP")
+			_, _ = fmt.Fprintf(out, "skipped (%s)\n", server.KeepReason)
+		} else if hasSampleTag(server.Tags) {
 			// skip any server with a C66-STACK tag containing "sample" —
 			// previously only checked for vultr, leaving AWS/DO/Hetzner sample
 			// stacks vulnerable to deletion.
@@ -394,7 +419,8 @@ func deleteServers(ctx context.Context, cloud string, servers []core.Server) {
 			_, _ = fmt.Fprintf(out, "skipped (unknown age — malformed Created)\n")
 		} else if hasLongName(server.Name, server.Tags) {
 			printServer(server, "LONG")
-			if server.Age > flagMaxAgeLong {
+			// whichever is higher: a marker must never make a server go sooner
+			if server.Age > max(flagMaxAgeLong, flagMaxAgeNormal) {
 				if flagMock {
 					_, _ = fmt.Fprintf(out, "Mock deleted!\n")
 				} else {
@@ -433,7 +459,13 @@ func deleteLoadBalancers(ctx context.Context, loadBalancers []core.LoadBalancer)
 	minAge := 1.0 / 24.0
 
 	for _, loadBalancer := range loadBalancers {
-		if isPermanent(loadBalancer.Name, loadBalancer.Tags) {
+		if loadBalancer.KeepReason != "" {
+			printLoadBalancer(loadBalancer, "KEEP")
+			_, _ = fmt.Fprintf(out, "skipped (%s)\n", loadBalancer.KeepReason)
+		} else if hasSampleTag(loadBalancer.Tags) {
+			printLoadBalancer(loadBalancer, "SMPL")
+			_, _ = fmt.Fprintf(out, "skipped (sample tag)\n")
+		} else if isPermanent(loadBalancer.Name, loadBalancer.Tags) {
 			printLoadBalancer(loadBalancer, "PERM")
 			_, _ = fmt.Fprintf(out, "skipped (permanent)\n")
 		} else if loadBalancer.Age <= 0 {
@@ -501,7 +533,9 @@ func deleteVolumes(ctx context.Context, volumes []core.Volume) {
 
 	for _, volume := range volumes {
 		printVolume(volume)
-		if isPermanent(volume.Name, volume.Tags) {
+		if volume.KeepReason != "" {
+			_, _ = fmt.Fprintf(out, "skipped (%s)\n", volume.KeepReason)
+		} else if isPermanent(volume.Name, volume.Tags) {
 			_, _ = fmt.Fprintf(out, "skipped (permanent)\n")
 		} else if hasSampleTag(volume.Tags) {
 			// sample-stack volumes must be spared along with their owning
