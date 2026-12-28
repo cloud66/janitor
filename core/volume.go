@@ -8,6 +8,8 @@ type Volume struct {
 	Region   string
 	Attached bool     // true if volume is attached to an instance
 	Tags     []string // normalized as "key=value" strings across all clouds
+	// why it must never be deleted, set by an executor whose cloud has such a rule; empty when only main's rules count
+	KeepReason string
 }
 
 // VolumeSorter sorts volumes by age (oldest first)

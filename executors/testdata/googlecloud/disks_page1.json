@@ -1,0 +1,24 @@
+{
+  "kind": "compute#diskAggregatedList",
+  "nextPageToken": "page-2",
+  "warning": {"code": "UNREACHABLE", "message": "some zones did not answer"},
+  "unreachables": ["zones/asia-east1-a"],
+  "items": {
+    "zones/us-central1-a": {
+      "disks": [
+        {
+          "id": "2001",
+          "name": "c66shopweb-abc-disk1",
+          "creationTimestamp": "2024-01-01T00:00:00.000-08:00",
+          "users": ["https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-a/instances/c66shopweb-abc"]
+        },
+        {
+          "id": "2002",
+          "name": "orphan-disk",
+          "creationTimestamp": "2024-01-01T00:00:00.000-08:00",
+          "labels": {"env": "test", "c66-stack": "shop"}
+        }
+      ]
+    }
+  }
+}

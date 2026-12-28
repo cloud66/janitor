@@ -13,6 +13,7 @@ import (
 // the reviewer panel flagged stdout-only assertions as too weak (a broken
 // skip that still printed the tag would pass).
 type fakeExecutor struct {
+	deletedServers []core.Server
 	deletedKeys    []core.SshKey
 	deletedLBs     []core.LoadBalancer
 	deletedVolumes []core.Volume
@@ -22,7 +23,8 @@ func (f *fakeExecutor) ServersGet(ctx context.Context, vendorIDs []string, regio
 	return nil, core.ErrUnsupported
 }
 func (f *fakeExecutor) ServerDelete(ctx context.Context, s core.Server) error {
-	return core.ErrUnsupported
+	f.deletedServers = append(f.deletedServers, s)
+	return nil
 }
 func (f *fakeExecutor) ServerStop(ctx context.Context, s core.Server) error {
 	return core.ErrUnsupported

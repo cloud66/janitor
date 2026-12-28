@@ -11,6 +11,8 @@ type LoadBalancer struct {
 	LoadBalancerArn string
 	TargetGroupArns []string
 	ListenerArns    []string
+	// why it must never be deleted, set by an executor whose cloud has such a rule; empty when only main's rules count
+	KeepReason string
 }
 
 // LoadBalancerSorter sorts load balancers by age (descending — oldest first).

@@ -3,11 +3,13 @@ package executors
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -246,5 +248,29 @@ func TestDigitalOcean_SshKeysGet(t *testing.T) {
 	}
 	if len(keys) != 2 {
 		t.Fatalf("want 2 keys, got %d", len(keys))
+	}
+}
+
+// DigitalOcean allows no "=" in a tag, so Cloud 66 writes "key:value" there, while main reads "key=value".
+func TestDigitalOcean_TagsAreKeyValue(t *testing.T) {
+	const tags = `"tags": ["source:cloud66", "c66-app:permanent-shop", "k8s:a:b", "plain", "env=dev"]`
+	want := []string{"source=cloud66", "c66-app=permanent-shop", "k8s=a:b", "plain", "env=dev"}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"droplets":[{"id":1,` + tags + `}],"load_balancers":[{"id":"lb",` + tags + `}],"volumes":[{"id":"vol",` + tags + `}]}`))
+	}))
+	defer ts.Close()
+	ctx := newDOCtx(ts)
+
+	servers, serversErr := DigitalOcean{}.ServersGet(ctx, nil, nil)
+	loadBalancers, loadBalancersErr := DigitalOcean{}.LoadBalancersGet(ctx, false)
+	volumes, volumesErr := DigitalOcean{}.VolumesGet(ctx)
+	if err := errors.Join(serversErr, loadBalancersErr, volumesErr); err != nil || len(servers) != 1 || len(loadBalancers) != 1 || len(volumes) != 1 {
+		t.Fatalf("want one of each, got %v, %v, %v, %v", servers, loadBalancers, volumes, err)
+	}
+	for kind, got := range map[string][]string{"server": servers[0].Tags, "load balancer": loadBalancers[0].Tags, "volume": volumes[0].Tags} {
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: want %v, got %v", kind, want, got)
+		}
 	}
 }

@@ -3,6 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"flag"
+	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -72,6 +77,207 @@ func TestRequireYesGate(t *testing.T) {
 				t.Errorf("refusal message must mention --yes flag, got %q", msg)
 			}
 		})
+	}
+}
+
+// --- credential flag tests ---
+
+// credentialCases is written out rather than derived from credentialFlags, so
+// that a flag paired with another cloud's variable fails.
+var credentialCases = []struct {
+	name  string
+	env   string
+	value *string
+}{
+	{"do-pat", "JANITOR_DO_PAT", &flagDOPat},
+	{"aws-access-key-id", "JANITOR_AWS_ACCESS_KEY_ID", &flagAWSAccessKeyID},
+	{"aws-secret-access-key", "JANITOR_AWS_SECRET_ACCESS_KEY", &flagAWSSecretAccessKey},
+	{"vultr-pat", "JANITOR_VULTR_PAT", &flagVultrPat},
+	{"hetzner-pat", "JANITOR_HETZNER_PAT", &flagHetznerPat},
+	// not a secret, but a key pasted here by mistake must not be printed either
+	{"gcp-project", "JANITOR_GCP_PROJECT", &flagGCPProject},
+}
+
+// parseCredentials sets every credential variable to "env-<flag name>", parses
+// args like main() does, and returns the parse error and the usage text.
+func parseCredentials(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	for _, tt := range credentialCases {
+		value, prev := tt.value, *tt.value
+		t.Cleanup(func() { *value = prev })
+		t.Setenv(tt.env, "env-"+tt.name)
+	}
+	usage := &bytes.Buffer{}
+	fs := flag.NewFlagSet("janitor", flag.ContinueOnError)
+	fs.SetOutput(usage)
+	registerCredentialFlags(fs)
+	err := fs.Parse(args)
+	return usage.String(), err
+}
+
+func TestCredentialFlags_UsageHidesSecrets(t *testing.T) {
+	for _, arg := range []string{"--actoin=delete", "--help"} {
+		t.Run(arg, func(t *testing.T) {
+			usage, err := parseCredentials(t, arg)
+			if err == nil {
+				t.Fatalf("%s must stop parsing and print the usage text", arg)
+			}
+			checkCredentialUsage(t, usage)
+		})
+	}
+}
+
+// checkCredentialUsage wants every credential flag and its variable named, without the variable's value.
+func checkCredentialUsage(t *testing.T, usage string) {
+	t.Helper()
+	for _, tt := range credentialCases {
+		if strings.Contains(usage, "env-"+tt.name) {
+			t.Errorf("usage text prints the value of %s", tt.env)
+		}
+		if !strings.Contains(usage, "-"+tt.name+" string") || !strings.Contains(usage, tt.env) {
+			t.Errorf("usage text must name --%s and %s", tt.name, tt.env)
+		}
+	}
+	if t.Failed() {
+		t.Logf("usage text:\n%s", usage)
+	}
+}
+
+// runMain runs main itself in a child process, because it exits, and returns its output and exit code.
+func runMain(t *testing.T, env []string, args ...string) (string, int) {
+	t.Helper()
+	const childMarker = "JANITOR_TEST_RUN_MAIN"
+	if os.Getenv(childMarker) != "" {
+		os.Args = append([]string{"janitor"}, strings.Split(os.Getenv(childMarker), "\n")...)
+		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+		main()
+		os.Exit(0)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^"+strings.Split(t.Name(), "/")[0]+"$")
+	// a bare environment, so that no real credential of this machine can reach a live run
+	child.Env = append([]string{childMarker + "=" + strings.Join(args, "\n")}, env...)
+	output, err := child.CombinedOutput()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		t.Fatalf("run main: %v", err)
+	}
+	return string(output), child.ProcessState.ExitCode()
+}
+
+// the other tests only call registerCredentialFlags. --help stops main before any action.
+func TestCredentialFlags_RegisteredByMain(t *testing.T) {
+	// has no flag on purpose, so it is not in credentialCases
+	const gcpKey = "env-gcp-credentials"
+	env := []string{"JANITOR_GCP_CREDENTIALS=" + gcpKey}
+	for _, tt := range credentialCases {
+		env = append(env, tt.env+"=env-"+tt.name)
+	}
+	usage, code := runMain(t, env, "--help")
+	if code != 0 {
+		t.Errorf("janitor --help: want exit code 0, got %d", code)
+	}
+	if strings.Contains(usage, gcpKey) {
+		t.Error("usage text prints the value of JANITOR_GCP_CREDENTIALS")
+	}
+	checkCredentialUsage(t, usage)
+}
+
+// every case names a cloud without credentials, so nothing can be deleted even when a check is broken.
+func TestMain_RefusesUnsafeSettings(t *testing.T) {
+	live := []string{"--action=delete", "--clouds=googlecloud", "--mock=false", "--yes"}
+	cases := []struct {
+		name string
+		env  []string
+		args []string
+		want string
+	}{
+		{"live without --yes", nil, []string{"--action=delete", "--clouds=googlecloud", "--mock=false"}, "--yes"},
+		{"MOCK=false without --yes", []string{"MOCK=false"}, []string{"--action=delete", "--clouds=googlecloud"}, "--yes"},
+		{"a stray word hides the flags after it", nil, append(slices.Clone(live), "true", "--mock=true"), "after the flags"},
+		{"decimal comma", []string{"MAX_AGE_NORMAL=0,8"}, live, "MAX_AGE_NORMAL"},
+		{"unit in the long limit", []string{"MAX_AGE_LONG=5d"}, live, "MAX_AGE_LONG"},
+		{"zero limit", []string{"MAX_AGE_NORMAL=0"}, live, "max-age-regular"},
+		{"negative limit", nil, append(slices.Clone(live), "--max-age-long=-1"), "max-age-long"},
+		{"zero long limit", []string{"MAX_AGE_LONG=0"}, live, "max-age-long"},
+		{"long limit that is not a number", nil, append(slices.Clone(live), "--max-age-long=NaN"), "max-age-long"},
+		{"limit that is not a number", nil, append(slices.Clone(live), "--max-age-regular=NaN"), "max-age-regular"},
+		{"unreadable number of SSH keys", []string{"SSH_KEYS_KEEP_COUNT=ten"}, live, "SSH_KEYS_KEEP_COUNT"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			output, code := runMain(t, tc.env, tc.args...)
+			if code != 2 || !strings.Contains(output, tc.want) {
+				t.Errorf("want exit code 2 and %q, got %d and:\n%s", tc.want, code, output)
+			}
+			if strings.Contains(output, "[GOOGLECLOUD]") {
+				t.Errorf("must stop before any cloud is touched, got:\n%s", output)
+			}
+		})
+	}
+}
+
+// a leftover word can be a token, so it is counted but not shown.
+func TestMain_DoesNotPrintStrayWords(t *testing.T) {
+	output, _ := runMain(t, nil, "--action=delete", "--clouds=googlecloud", "stray-token")
+	if strings.Contains(output, "stray-token") {
+		t.Errorf("the stray word must not be printed, got:\n%s", output)
+	}
+}
+
+func TestMain_DefaultsAndGoogleCloudWiring(t *testing.T) {
+	const googleOnly = "no google cloud project configured"
+	output, code := runMain(t, nil, "--action=delete", "--clouds=googlecloud")
+	if code != 0 {
+		t.Errorf("want exit code 0, got %d", code)
+	}
+	for _, want := range []string{"[MOCK] [GOOGLECLOUD]", googleOnly, "NORMAL ALLOWANCE: 0.380 days", "LONG ALLOWANCE: 5.000 days"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("want %q in the output, got:\n%s", want, output)
+		}
+	}
+
+	output, _ = runMain(t, []string{"MAX_AGE_NORMAL=0.8", "MAX_AGE_LONG=6", "MOCK=false"}, "--action=delete", "--clouds=googlecloud", "--yes")
+	for _, want := range []string{"LIVE DELETION MODE", googleOnly, "NORMAL ALLOWANCE: 0.800 days", "LONG ALLOWANCE: 6.000 days"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("want %q in the live output, got:\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "[MOCK]") {
+		t.Errorf("a live run must not call itself a mock run, got:\n%s", output)
+	}
+}
+
+func TestCredentialFlags_FallBackToEnv(t *testing.T) {
+	if _, err := parseCredentials(t); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range credentialCases {
+		if want := "env-" + tt.name; *tt.value != want {
+			t.Errorf("--%s = %q, want %q from %s", tt.name, *tt.value, want, tt.env)
+		}
+	}
+}
+
+func TestCredentialFlags_CommandLineWins(t *testing.T) {
+	// an empty value counts as given: it must not send a run to the account of the variable
+	for _, value := range []string{"cli-value", ""} {
+		for _, given := range credentialCases {
+			arg := "--" + given.name + "=" + value
+			t.Run(arg, func(t *testing.T) {
+				if _, err := parseCredentials(t, arg); err != nil {
+					t.Fatal(err)
+				}
+				for _, tt := range credentialCases {
+					want := "env-" + tt.name
+					if tt.name == given.name {
+						want = value
+					}
+					if *tt.value != want {
+						t.Errorf("--%s = %q, want %q", tt.name, *tt.value, want)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -221,6 +427,16 @@ func TestHasSampleTag(t *testing.T) {
 			desc:     "case insensitive value",
 			tags:     []string{"C66-STACK=MAESTRO-SAMPLE-PRD"},
 			expected: true,
+		},
+		{
+			desc:     "the key Cloud 66 uses today",
+			tags:     []string{"c66-app=shop-sample-prd"},
+			expected: true,
+		},
+		{
+			desc:     "a key that only starts the same",
+			tags:     []string{"c66-app-env=sample"},
+			expected: false,
 		},
 		{
 			desc:     "no match without sample in value",
@@ -644,6 +860,69 @@ func ctxWithExec(fe *fakeExecutor) context.Context {
 	return context.WithValue(context.Background(), core.ExecutorKey, fe)
 }
 
+func TestDeleteServers_CallLog(t *testing.T) {
+	const normal, long = 1.0, 5.0
+	cases := []struct {
+		desc       string
+		server     core.Server
+		wantDelete bool
+	}{
+		{"unmarked and too old", core.Server{Name: "web", Age: normal + 0.1}, true},
+		{"unmarked and young", core.Server{Name: "web", Age: normal - 0.1}, false},
+		{"long and too old", core.Server{Name: "long-web", Age: long + 0.1}, true},
+		{"long and young", core.Server{Name: "long-web", Age: long - 0.1}, false},
+		{"permanent name", core.Server{Name: "permanent-web", Age: 100}, false},
+		{"permanent tag", core.Server{Name: "web", Age: 100, Tags: []string{"lifecycle=permanent"}}, false},
+		{"sample tag", core.Server{Name: "web", Age: 100, Tags: []string{"C66-STACK=shop-sample"}}, false},
+		{"unknown age", core.Server{Name: "web", Age: 0}, false},
+		{"kept by the executor", core.Server{Name: "web", Age: 100, KeepReason: "no label"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			withFlags(t, false, normal, long)
+			fe := &fakeExecutor{}
+			got := captureOutput(t, func() { deleteServers(ctxWithExec(fe), "aws", []core.Server{tc.server}) })
+			if deleted := len(fe.deletedServers) == 1; deleted != tc.wantDelete {
+				t.Errorf("deleted = %v, want %v; output %q", deleted, tc.wantDelete, got)
+			}
+		})
+	}
+}
+
+// a server marked long must never go sooner than an unmarked one.
+func TestDeleteServers_LongIsNeverShorter(t *testing.T) {
+	withFlags(t, false, 30, 5)
+	fe := &fakeExecutor{}
+	captureOutput(t, func() {
+		deleteServers(ctxWithExec(fe), "aws", []core.Server{{Name: "long-young", Age: 6}, {Name: "long-old", Age: 31}})
+	})
+	if len(fe.deletedServers) != 1 || fe.deletedServers[0].Name != "long-old" {
+		t.Errorf("want only long-old deleted, got %+v", fe.deletedServers)
+	}
+}
+
+// an executor's reason to keep something wins over every rule in main, and is shown.
+func TestKeepReason_SkipsAndIsPrinted(t *testing.T) {
+	const reason = "no c66-stack label"
+	withFlags(t, false, 0.38, 5.0)
+	fe := &fakeExecutor{}
+	ctx := ctxWithExec(fe)
+	for kind, run := range map[string]func(){
+		"server": func() { deleteServers(ctx, "googlecloud", []core.Server{{Name: "web", Age: 10, KeepReason: reason}}) },
+		"load balancer": func() {
+			deleteLoadBalancers(ctx, []core.LoadBalancer{{Name: "lb", Age: 10, KeepReason: reason}})
+		},
+		"volume": func() { deleteVolumes(ctx, []core.Volume{{Name: "disk", Age: 10, KeepReason: reason}}) },
+	} {
+		if got := captureOutput(t, run); !strings.Contains(got, "skipped ("+reason+")") {
+			t.Errorf("%s: want the reason printed, got %q", kind, got)
+		}
+	}
+	if len(fe.deletedServers)+len(fe.deletedLBs)+len(fe.deletedVolumes) != 0 {
+		t.Errorf("nothing may be deleted, got %+v", fe)
+	}
+}
+
 func TestDeleteLoadBalancers_CallLog(t *testing.T) {
 	// non-mock: exercise the real executor path so LoadBalancerDelete fires.
 	withFlags(t, false, flagMaxAgeNormal, flagMaxAgeLong)
@@ -652,10 +931,12 @@ func TestDeleteLoadBalancers_CallLog(t *testing.T) {
 
 	lbs := []core.LoadBalancer{
 		// each skip reason should NOT hit LoadBalancerDelete
-		{Name: "permanent-lb", Age: 2.0, InstanceCount: 0, Region: "us", Type: "alb"}, // PERM
-		{Name: "active-lb", Age: 2.0, InstanceCount: 3, Region: "us", Type: "alb"},    // LIVE
-		{Name: "new-lb", Age: 0.01, InstanceCount: 0, Region: "us", Type: "alb"},      // NEW
-		{Name: "mystery-lb", Age: 2.0, InstanceCount: -1, Region: "us", Type: "alb"},  // N/A
+		{Name: "permanent-lb", Age: 2.0, InstanceCount: 0, Region: "us", Type: "alb"},                    // PERM
+		{Name: "active-lb", Age: 2.0, InstanceCount: 3, Region: "us", Type: "alb"},                       // LIVE
+		{Name: "new-lb", Age: 0.01, InstanceCount: 0, Region: "us", Type: "alb"},                         // NEW
+		{Name: "mystery-lb", Age: 2.0, InstanceCount: -1, Region: "us", Type: "alb"},                     // N/A
+		{Name: "labelled-lb", Age: 2.0, Type: "googlecloud", Tags: []string{"c66-stack=permanent-shop"}}, // PERM
+		{Name: "sample-lb", Age: 2.0, Type: "googlecloud", Tags: []string{"c66-stack=shop-sample"}},      // SMPL
 		// only this one is eligible for delete
 		{Name: "dead-lb", Age: 2.0, InstanceCount: 0, Region: "us", Type: "alb"},
 	}

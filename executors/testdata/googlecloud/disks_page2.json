@@ -1,0 +1,22 @@
+{
+  "kind": "compute#diskAggregatedList",
+  "items": {
+    "regions/us-central1": {
+      "disks": [
+        {
+          "id": "2003",
+          "name": "regional-disk",
+          "creationTimestamp": "2024-01-01T00:00:00.000-08:00"
+        }
+      ]
+    },
+    "zones/europe-west1-b": {
+      "disks": [
+        {
+          "id": "2004",
+          "name": "disk-no-created"
+        }
+      ]
+    }
+  }
+}

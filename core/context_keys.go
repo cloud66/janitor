@@ -20,12 +20,15 @@ const (
 	AWSSecretAccessKeyKey ctxKey = "JANITOR_AWS_SECRET_ACCESS_KEY"
 	VultrPatKey           ctxKey = "JANITOR_VULTR_PAT"
 	HetznerPatKey         ctxKey = "JANITOR_HETZNER_PAT"
+	GCPProjectKey         ctxKey = "JANITOR_GCP_PROJECT"
+	GCPCredentialsKey     ctxKey = "JANITOR_GCP_CREDENTIALS"
 
 	// test-only: optional base-URL overrides per provider. when set, the
 	// executor's client() method points the SDK at the given URL.
 	DOBaseURLKey      ctxKey = "JANITOR_DO_BASE_URL"
 	VultrBaseURLKey   ctxKey = "JANITOR_VULTR_BASE_URL"
 	HetznerBaseURLKey ctxKey = "JANITOR_HETZNER_BASE_URL"
+	GCPBaseURLKey     ctxKey = "JANITOR_GCP_BASE_URL"
 
 	// ExecutorKey is where main stashes the resolved ExecutorInterface for the
 	// current cloud so helper funcs in main.go can pull it back out.
@@ -46,8 +49,11 @@ const (
 // case-insensitively so "C66-STACK" and "c66-stack" both hit.
 const TagKeyC66Stack = "C66-STACK"
 
-// tag-value markers used by the janitor classification logic. compared via
-// case-insensitive substring match against resource names and tag values.
+// TagKeyC66App is what Cloud 66 calls the same tag on newer servers and load balancers.
+const TagKeyC66App = "C66-APP"
+
+// markers used by the janitor classification logic, compared case-insensitively. main matches permanent and
+// long as whole words in names and tag values, and sample anywhere in the value of a stack tag.
 const (
 	TagPermanent = "permanent"
 	TagLong      = "long"
