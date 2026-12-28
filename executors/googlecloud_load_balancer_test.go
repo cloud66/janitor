@@ -730,6 +730,9 @@ func TestGoogleCloud_LoadBalancerDelete_NextRunFinishesAfterAFailure(t *testing.
 			if err == nil || !strings.Contains(err.Error(), "certificate is stuck") || !strings.Contains(err.Error(), "lb1-abc-ssl-qwert") {
 				t.Errorf("want an error naming the certificate, got %v", err)
 			}
+			if err != nil && strings.Contains(err.Error(), "no longer works") {
+				t.Errorf("the first stage may have deleted nothing yet, got %v", err)
+			}
 			if len(fake.resources) != 3 || fake.resources[certificate] == nil || fake.resources["global/addresses/lb1-abc-reservedip"] == nil {
 				t.Errorf("want the certificate, the instance group and the reserved IP left, got %v", fake.resources)
 			}
@@ -783,6 +786,9 @@ func TestGoogleCloud_LoadBalancerDelete_ChecksAgainBeforeTheIPGoes(t *testing.T)
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "not finished") {
 				t.Errorf("want an unfinished delete because of %q, got %v", tc.want, err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "no longer works") {
+				t.Errorf("want an error saying that the load balancer no longer works, got %v", err)
 			}
 			if left := slices.Sorted(maps.Keys(fake.resources)); !reflect.DeepEqual(left, tc.left) {
 				t.Errorf("want %v left, got %v", tc.left, left)

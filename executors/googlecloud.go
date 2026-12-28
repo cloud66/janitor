@@ -188,6 +188,10 @@ func (g GoogleCloud) VolumeDelete(ctx context.Context, volume core.Volume) error
 	if len(disk.Users) > 0 {
 		return fmt.Errorf("not deleting %s: it is attached again", volume.VendorID)
 	}
+	// age only grows, unless the disk was detached again or a timestamp became unusable
+	if gcpDiskAge(ctx, disk) < volume.Age {
+		return fmt.Errorf("not deleting %s: it was attached and detached since it was listed, or has no usable timestamp", volume.VendorID)
+	}
 	if listed.scopeType == "regions" {
 		return gcpDeleteResult(service.RegionDisks.Delete(project, listed.location, listed.name).Context(ctx).Do())
 	}

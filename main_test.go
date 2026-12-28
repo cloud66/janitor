@@ -166,13 +166,18 @@ func runMain(t *testing.T, env []string, args ...string) (string, int) {
 
 // the other tests only call registerCredentialFlags. --help stops main before any action.
 func TestCredentialFlags_RegisteredByMain(t *testing.T) {
-	var env []string
+	// has no flag on purpose, so it is not in credentialCases
+	const gcpKey = "env-gcp-credentials"
+	env := []string{"JANITOR_GCP_CREDENTIALS=" + gcpKey}
 	for _, tt := range credentialCases {
 		env = append(env, tt.env+"=env-"+tt.name)
 	}
 	usage, code := runMain(t, env, "--help")
 	if code != 0 {
 		t.Errorf("janitor --help: want exit code 0, got %d", code)
+	}
+	if strings.Contains(usage, gcpKey) {
+		t.Error("usage text prints the value of JANITOR_GCP_CREDENTIALS")
 	}
 	checkCredentialUsage(t, usage)
 }

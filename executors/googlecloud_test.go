@@ -264,6 +264,40 @@ func TestGoogleCloud_VolumeDelete_AttachedAgain(t *testing.T) {
 	}
 }
 
+// an attach and detach since the listing starts the wait anew, which main cannot see.
+func TestGoogleCloud_VolumeDelete_DetachedSinceTheListing(t *testing.T) {
+	ago := func(days int) string { return time.Now().AddDate(0, 0, -days).Format(time.RFC3339) }
+	cases := []struct {
+		name, detached string
+		wantDelete     bool
+	}{
+		{"timestamps did not change", ago(5), true},
+		{"detached just now", ago(0), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, calls := newGCPDeleteServer(t, gcpReply{200, `{"id":"1001","labels":{"c66-stack":"shop"},
+				"creationTimestamp":"` + ago(10) + `","lastDetachTimestamp":"` + tc.detached + `"}`}, gcpReply{200, `{}`})
+			volume := core.Volume{VendorID: testGCPZone + "/disks/disk-a/1001", Age: 4.9, Tags: []string{"c66-stack=shop"}}
+
+			err := GoogleCloud{}.VolumeDelete(newGCPCtx(ts), volume)
+
+			wantCalls := []string{"GET /projects/test-project/" + testGCPZone + "/disks/disk-a"}
+			if tc.wantDelete {
+				wantCalls = append(wantCalls, "DELETE /projects/test-project/"+testGCPZone+"/disks/disk-a")
+				if err != nil {
+					t.Errorf("want the disk deleted, got %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "not deleting "+volume.VendorID) || !strings.Contains(err.Error(), "detached since") {
+				t.Errorf("want a refusal because it was detached since the listing, got %v", err)
+			}
+			if got := calls(); !reflect.DeepEqual(got, wantCalls) {
+				t.Errorf("want calls %v, got %v", wantCalls, got)
+			}
+		})
+	}
+}
+
 func TestGCPKeepReason(t *testing.T) {
 	cases := []struct {
 		name   string
